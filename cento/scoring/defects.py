@@ -33,9 +33,11 @@ from cento.constants import (
     DEFECT_PIANKU,
     DEFECT_SAME_POS_REPEAT,
     DEFECT_SUSPECT_HEZHANG,
+    DEFECT_TOPO_MISMATCH,
     EXTERNAL_DATA_DIR,
     FUNCTION_CHARS,
     FUNCTION_UPOS_IDS,
+    SAME_POS_EXEMPT_PARTICLES,
     SEM_BIT_COLOR_LIGHT,
     SEM_BIT_FLORA,
     SEM_BIT_GEOGRAPHY,
@@ -600,6 +602,8 @@ def analyze_couplet_relations(
     weights: Mapping[str, Any] | None = None,
     kb: LexicalKnowledgeBase | None = None,
     allow_wuqing: bool = False,
+    query_role: Literal["up", "down", "pair"] = "pair",
+    construct_mismatch: bool = False,
 ) -> DefectAnalysis:
     """Run full poetic defect & style judgement on an aligned upper/lower couplet."""
     lex_kb = kb or get_default_lexical_kb()
@@ -626,15 +630,51 @@ def analyze_couplet_relations(
 
     # 1. Intra-line repetition isomorphism vs inter-line character collisions (§1.2 Rule 3)
     intra_topo_valid, topo_positions = evaluate_intra_topology(up_text[:L], down_text[:L])
-    topo_bonus = beta_topo if intra_topo_valid else 0.0
+    _, up_rep_groups = canonical_topo_pattern(up_text[:L])
+    _, dn_rep_groups = canonical_topo_pattern(down_text[:L])
+    max_rep_groups = max(len(up_rep_groups), len(dn_rep_groups))
+    topo_bonus = (beta_topo * (1.75 if max_rep_groups >= 2 else 1.0)) if intra_topo_valid else 0.0
     if intra_topo_valid:
         diagnostics.append(f"句内自重拓扑同构（位置 {[p + 1 for p in sorted(topo_positions)]}），获回环巧对加成 +{topo_bonus:.2f}")
+
+    # Enforce structural repetition conservation during retrieval (`query_role in ("up", "down")`)
+    topo_mismatch_detected = False
+    if query_role in ("up", "down") and not intra_topo_valid:
+        req_groups = up_rep_groups if query_role == "up" else dn_rep_groups
+        oth_groups = dn_rep_groups if query_role == "up" else up_rep_groups
+        req_edges = {(i, j) for grp in req_groups for idx_a, i in enumerate(grp) for j in grp[idx_a + 1 :]}
+        oth_edges = {(i, j) for grp in oth_groups for idx_a, i in enumerate(grp) for j in grp[idx_a + 1 :]}
+        if req_edges:
+            matched_edges = len(req_edges & oth_edges)
+            topo_mismatch_detected = True
+            if matched_edges == 0:
+                d_topo = 0.40 if len(req_groups) >= 2 else 0.24
+                diagnostics.append(f"未应重字：原句含 {len(req_groups)} 组句内复字格，配句未以同位复字相呼应（-{d_topo:.2f}）")
+            else:
+                d_topo = 0.14
+                diagnostics.append(f"未应重字：原句含 {len(req_groups)} 组句内复字，配句仅呼应部分复字位（-{d_topo:.2f}）")
+            defects.append(DEFECT_TOPO_MISMATCH)
+            delta_breakdown[DEFECT_TOPO_MISMATCH] = d_topo
+        elif oth_groups and any((grp[k + 1] - grp[k]) == 1 for grp in oth_groups for k in range(len(grp) - 1)):
+            # Query has NO repetition (`兩個黃鸝...`), candidate injects unrequested adjacent reduplication (`雙雙白鷺...`)
+            topo_mismatch_detected = True
+            d_topo = 0.12
+            defects.append(DEFECT_TOPO_MISMATCH)
+            delta_breakdown[DEFECT_TOPO_MISMATCH] = d_topo
+            diagnostics.append(f"未应重字：原句无叠字而配句单侧使用叠字，句格不对称（-{d_topo:.2f}）")
+    elif not intra_topo_valid and (len(up_rep_groups) >= 2 or len(dn_rep_groups) >= 2):
+        # In free-pair evaluation (`query_role == "pair"`), multi-group loop asymmetry is also broken conservation
+        topo_mismatch_detected = True
+        d_topo = 0.36
+        defects.append(DEFECT_TOPO_MISMATCH)
+        delta_breakdown[DEFECT_TOPO_MISMATCH] = d_topo
+        diagnostics.append(f"未应重字：一联含多组复字回环而对句未以同格复字呼应（-{d_topo:.2f}）")
 
     same_pos_collisions: list[int] = []
     exempt_func_positions: set[int] = set()
     for i in range(L):
         if up_text[i] == down_text[i]:
-            if up_text[i] in FUNCTION_CHARS:
+            if up_text[i] in SAME_POS_EXEMPT_PARTICLES:
                 exempt_func_positions.add(i)
             else:
                 same_pos_collisions.append(i)
@@ -652,15 +692,35 @@ def analyze_couplet_relations(
         )
 
     same_pos_set = set(same_pos_collisions) | exempt_func_positions
+    # Detect symmetric chiasmic repetition swap (交股回环对, e.g. `年年歲歲花相似 / 歲歲年年人不同`):
+    # requires full intra-line topology isomorphism AND only exempts the swapped repetition slots themselves!
+    up_rep_chars = {up_text[grp[0]] for grp in up_rep_groups}
+    dn_rep_chars = {down_text[grp[0]] for grp in dn_rep_groups}
+    is_chiasmic_swap = bool(
+        intra_topo_valid
+        and len(up_rep_groups) >= 2
+        and len(up_rep_groups) == len(dn_rep_groups)
+        and up_rep_chars == dn_rep_chars
+        and not any(up_text[i] == down_text[i] for grp in up_rep_groups for i in grp)
+    )
+    chiasmic_exempt_positions: set[int] = set(topo_positions) if is_chiasmic_swap else set()
+
     cross_collision_chars: list[str] = []
     down_non_same_chars = {
         down_text[j]
         for j in range(L)
-        if j not in same_pos_set and down_text[j] not in FUNCTION_CHARS
+        if j not in same_pos_set
+        and j not in chiasmic_exempt_positions
+        and down_text[j] not in SAME_POS_EXEMPT_PARTICLES
     }
     for i in range(L):
         ch = up_text[i]
-        if i not in same_pos_set and ch not in FUNCTION_CHARS and ch in down_non_same_chars:
+        if (
+            i not in same_pos_set
+            and i not in chiasmic_exempt_positions
+            and ch not in SAME_POS_EXEMPT_PARTICLES
+            and ch in down_non_same_chars
+        ):
             if ch not in cross_collision_chars:
                 cross_collision_chars.append(ch)
 
@@ -918,11 +978,12 @@ def analyze_couplet_relations(
             raw_anti = max(p_anti, rule_anti_conf) * struct_gate
             bonus_anti = float(min(1.0, max(0.15, raw_anti)))
 
-        # Primary structural grade (`工对` vs `宽对`)
+        # Primary structural grade (`工对` vs `宽对`) — broken repetition topology or VO/NP construct split cannot be `工对`
         eff_sem = min(1.0, s_sem + (0.15 if borrow_pos_set else 0.0))
-        if s_syn >= 0.70 and eff_sem >= 0.66:
+        can_be_gongdui = not topo_mismatch_detected and not construct_mismatch and not same_pos_collisions
+        if can_be_gongdui and s_syn >= 0.70 and eff_sem >= 0.66:
             styles.insert(0, STYLE_GONGDUI)
-        elif s_syn >= 0.52 and eff_sem >= 0.36:
+        elif s_syn >= 0.48 and eff_sem >= 0.34:
             styles.insert(0, STYLE_KUANDUI)
 
     # 6. Build per-position `relation_tag` in `{"#", "=", "↔", "⟳", "虚字", ""}`
@@ -938,13 +999,13 @@ def analyze_couplet_relations(
         )
         if intra_topo_valid and i in topo_positions:
             relation_tags.append("⟳")
-        elif i in exempt_func_positions or (u_is_func and i not in antonym_positions):
+        elif i in exempt_func_positions or (
+            u_is_func and i not in same_pos_collisions and i not in antonym_positions
+        ):
             relation_tags.append("虚字")
-        elif i in antonym_positions and not is_wuqing:
+        elif i in antonym_positions:
             relation_tags.append("↔")
-        elif is_wuqing and i in antonym_positions:
-            relation_tags.append("↔")
-        elif i in synonym_positions:
+        elif i in synonym_positions and i not in same_pos_collisions:
             relation_tags.append("=")
         elif sem_hit and i not in same_pos_collisions:
             relation_tags.append("#")
