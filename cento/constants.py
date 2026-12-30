@@ -251,7 +251,22 @@ NOMINAL_SEM_MASK: int = (
 # Closed Classical Function & Negation Character Sets (§1.2 Rule 3, §5.1.2)
 # ---------------------------------------------------------------------------
 FUNCTION_CHARS: frozenset[str] = frozenset("之其而以於于不無何相自與為乎者也哉焉矣")
+# Pure structural particles exempt from inter-line same-position collision (e.g. `之 == 之`);
+# negation/adverb/preposition-verb chars (`不/無/以/為/自/相/何/與`) MUST NOT be exempted when repeated identically!
+SAME_POS_EXEMPT_PARTICLES: frozenset[str] = frozenset("之其而於于乎者也哉焉矣")
 CLASSICAL_NEG_CHARS: frozenset[str] = frozenset("無莫不未非靡勿弗")
+
+# Classical correlative / prepositional frame markers (`以 X 為 Y` / `除 X 盡 Y` / `將 X V`)
+FRAME_PREP_HEADS: frozenset[str] = frozenset("以除將把因憑借隨自從微非")
+FRAME_PRED_TAILS: frozenset[str] = frozenset("為爲盡作如成似當皆總俱")
+
+# Persistent user feedback database (isolated from read-only `corpus.sqlite`)
+FEEDBACK_DIR: Path = DATA_DIR / "feedback"
+FEEDBACK_DB_PATH: Path = (
+    Path(os.environ["CENTO_FEEDBACK_DB"])
+    if os.environ.get("CENTO_FEEDBACK_DB")
+    else (FEEDBACK_DIR / "feedback.sqlite")
+)
 
 # Strict prohibition of t2s collapse pairs (§3.1 Rule 2)
 FORBIDDEN_T2S_COLLAPSE_PAIRS: tuple[tuple[str, str], ...] = (
@@ -298,6 +313,7 @@ DEFECT_SUSPECT_HEZHANG: str = "疑似合掌"
 DEFECT_SAME_POS_REPEAT: str = "联间同位重字"
 DEFECT_CROSS_POS_REPEAT: str = "联间异位重字"
 DEFECT_PIANKU: str = "偏枯"
+DEFECT_TOPO_MISMATCH: str = "未应重字"
 
 DEFECT_TAGS: tuple[str, ...] = (
     DEFECT_FULL_HEZHANG,
@@ -306,6 +322,7 @@ DEFECT_TAGS: tuple[str, ...] = (
     DEFECT_SAME_POS_REPEAT,
     DEFECT_CROSS_POS_REPEAT,
     DEFECT_PIANKU,
+    DEFECT_TOPO_MISMATCH,
 )
 
 # Cross-encoder 3-label semantic defect head order (§5.3)
@@ -323,6 +340,7 @@ DEFECT_BASE_DELTAS: dict[str, float] = {
     DEFECT_SAME_POS_REPEAT: 0.08,     # 0.08 for T0/T1, 0.04 for T2/T3, cap 0.16
     DEFECT_CROSS_POS_REPEAT: 0.03,    # per occurrence, cap 0.06
     DEFECT_PIANKU: 0.06,              # <= 0.08
+    DEFECT_TOPO_MISMATCH: 0.26,       # broken intra-line repetition conservation
 }
 
 DEFECT_CAPS: dict[str, float] = {
@@ -332,6 +350,7 @@ DEFECT_CAPS: dict[str, float] = {
     DEFECT_SAME_POS_REPEAT: 0.16,
     DEFECT_CROSS_POS_REPEAT: 0.06,
     DEFECT_PIANKU: 0.08,
+    DEFECT_TOPO_MISMATCH: 0.42,
 }
 
 # Tonal tiers & initial attenuation gammas (§1.3)
@@ -360,6 +379,7 @@ TAG_DISPLAY_TRAD: dict[str, str] = {
     "联间同位重字": "聯間同位重字",
     "联间异位重字": "聯間異位重字",
     "偏枯": "偏枯",
+    "未应重字": "未應重字",
     "虚字": "虛字",
 }
 

@@ -33,6 +33,8 @@ import opencc
 from cento.constants import (
     DATASETS_DIR,
     EXTERNAL_DATA_DIR,
+    FRAME_PRED_TAILS,
+    FRAME_PREP_HEADS,
     FUNCTION_CHARS,
     FUNCTION_UPOS_IDS,
     NOMINAL_SEM_MASK,
@@ -56,7 +58,11 @@ from cento.constants import (
     SEMANTIC_CLASSES_SIMP,
 )
 from cento.profile.rhyme import normalize_trad_variants
-from cento.profile.upos import ClassicalUposTagger, UposTagResult
+from cento.profile.upos import (
+    ClassicalUposTagger,
+    UposTagResult,
+    detect_prepositional_frame_slots,
+)
 
 PROFILE_SOURCES_DIR: Path = EXTERNAL_DATA_DIR / "profile_sources"
 DEFAULT_ERYA_PATH: Path = PROFILE_SOURCES_DIR / "erya.wikitext"
@@ -591,6 +597,7 @@ class ClassicalSemantics:
                 bi_spans.append((idx, idx + 1))
                 idx += 1
 
+        frame_markers, nominalized_slots = detect_prepositional_frame_slots(norm_text)
         out = [0] * L
         for s, e in bi_spans:
             w = norm_text[s:e]
@@ -603,11 +610,26 @@ class ClassicalSemantics:
                 bf = base_tags[pos]
                 coarse = coarse_ids[pos]
 
+                if pos in frame_markers:
+                    # Prepositional frame marker (`以`, `除`, `將`, `為`): strip spurious concrete noun senses (e.g. `除`=palace steps)
+                    out[pos] = 0
+                    continue
+
                 if coarse in FUNCTION_UPOS_IDS or ch in FUNCTION_CHARS:
                     out[pos] = 0
                     continue
 
                 m = self.get_static_char_mask(ch)
+
+                if pos in nominalized_slots:
+                    # Slot nominalization inside prepositional frame (e.g. `高人以【飲】為忙事` vs `浮世除【詩】盡強名`):
+                    # preserve nominal semantic bits (`飲食` on `飲`, `顏色` on `綠`) even when surface UPOS is VERB/ADJ!
+                    if ch in "飲酒茶茗酌醉杯觴樽":
+                        m |= SEM_BIT_FOOD_GEM | SEM_BIT_LIT_OFFICE
+                    elif ch in "詩書琴棋畫歌賦詞文墨":
+                        m |= SEM_BIT_LIT_OFFICE
+                    out[pos] = m & 0xFFFF
+                    continue
 
                 if coarse == 1:  # PROPN
                     if "NameType=Geo" in bf or "NameType=Nat" in bf or "Case=Loc" in bf:
@@ -618,7 +640,18 @@ class ClassicalSemantics:
                         m = (m & ~SEM_BIT_ACTION_STATE) | SEM_BIT_STEM_PROPER
                 elif coarse == 5 or ch in _NUMERAL_CHARS:  # NUM
                     m = (m & ~SEM_BIT_ACTION_STATE) | SEM_BIT_NUMBER_MEAS
-                elif coarse == 2:  # VERB (including stative predicates)
+                elif coarse == 3:  # ADJ (attributive modifier, e.g. `白雲`, `高人`, `忙事`, `眾船`)
+                    attr_keep = (
+                        SEM_BIT_COLOR_LIGHT
+                        | SEM_BIT_NUMBER_MEAS
+                        | SEM_BIT_DIRECTION_LOC
+                        | SEM_BIT_SEASON_TIME
+                        | SEM_BIT_EMOTION_SENSE
+                        | SEM_BIT_ACTION_STATE
+                    )
+                    kept = m & attr_keep
+                    m = kept if kept != 0 else (m | SEM_BIT_ACTION_STATE)
+                elif coarse == 2:  # VERB (dynamic / causative predicates)
                     if _is_strict_predicate_slot(pos, L, coarse_ids):
                         # Core predicate verb (e.g. "潭影空人心" 空@pos2): prune nominal sky/geography bits!
                         m = (m & ~NOMINAL_SEM_MASK) | SEM_BIT_ACTION_STATE
@@ -630,7 +663,7 @@ class ClassicalSemantics:
                         m = SEM_BIT_SEASON_TIME | SEM_BIT_ACTION_STATE
                     else:
                         m = (m & ~NOMINAL_SEM_MASK) | SEM_BIT_ACTION_STATE
-                else:  # NOUN / ADJ / OTHER content
+                else:  # NOUN / OTHER content
                     if "NounType=Clf" in bf:
                         m = SEM_BIT_NUMBER_MEAS
                     elif w_mask and bin(m).count("1") < 3:

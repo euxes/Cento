@@ -43,50 +43,27 @@ from cento.constants import (
     TONE_ZE,
 )
 
+from cento.corpus.normalizer import ORTHOGRAPHIC_VARIANT_MAP
+
 PROFILE_SOURCES_DIR: Path = EXTERNAL_DATA_DIR / "profile_sources"
 DEFAULT_PINGSHUI_PATH: Path = PROFILE_SOURCES_DIR / "pingshuiyun.wikitext"
 DEFAULT_PRIORS_PATH: Path = PROFILES_DIR / "dual_reading_priors.json"
 
-# Variant-only normalization to Canonical Traditional Chinese (§3.1 Rule 2: NEVER t2s!)
-_VARIANT_CHAR_MAP: dict[str, str] = {
-    "峯": "峰",
-    "疎": "疏",
-    "裡": "裏",
-    "迴": "回",
-    "箇": "個",
-    "麪": "麵",
-    "絃": "弦",
-    "鍊": "煉",
-    "脣": "唇",
-    "邨": "村",
-    "凮": "風",
-    "嵗": "歲",
-    "葢": "蓋",
-    "叙": "敘",
-    "卧": "臥",
-    "烟": "煙",
-    "妆": "妝",
-    "粧": "妝",
-    "畱": "留",
-    "畧": "略",
-    "羣": "群",
-    "衆": "眾",
-    "衞": "衛",
-    "鷄": "雞",
-    "鬭": "鬥",
-    "躰": "體",
-    "嵓": "巖",
-    "岩": "巖",
-    "榖": "穀",
-}
+# Unified single-source-of-truth orthographic variant normalization matching `corpus.sqlite` `norm_text`
+# (especially OpenCC `s2t` outputs like `爲->為`, `説->說`, `黄->黃`, `緑->綠`, `静->靜`, `眞->真`).
+_VARIANT_CHAR_MAP: dict[str, str] = dict(ORTHOGRAPHIC_VARIANT_MAP)
 _VARIANT_TRANS = str.maketrans(_VARIANT_CHAR_MAP)
 
 _S2T = opencc.OpenCC("s2t")
 _T2S = opencc.OpenCC("t2s")
 
-# Characters that exist in Canonical Traditional Chinese AND are also the Simplified form
-# of distinct Traditional characters (1-to-many Simplified ambiguity set).
-AMBIGUOUS_SIMP_CHARS: frozenset[str] = frozenset("云干发谷只余里后叶征系历复几尽")
+# Characters that genuinely appear in Canonical Traditional / classical editions (`corpus.sqlite` > 0 hits)
+# AND are also the Simplified form of distinct Traditional characters. Pure Simplified-only forms
+# (`发/历/复/尽`, 0 occurrences in Canonical Traditional corpus) MUST NOT be listed here!
+AMBIGUOUS_SIMP_CHARS: frozenset[str] = frozenset(
+    "云干谷只余里后叶征系几"
+    "斗采游烟台床并栖于占岩唇却迹脚岳笋葱厨兹洒夸耻尸厦皂咏泪辟吁范秘熏凶朴肴恒咸"
+)
 
 # Standard four regulated 5-char meter templates: (pos1, pos2, pos3) -> tail pos4
 # Derived from classical near-style rules (anti-Sanpingwei & anti-Sanzewei):
@@ -296,18 +273,17 @@ def normalize_query_to_trad(raw_query: str) -> tuple[str, list[str]]:
     if not cleaned:
         return "", []
 
-    # Variant normalization first
-    pre = normalize_trad_variants(cleaned)
-
-    # Check if user typed Traditional Chinese (and no Simplified-only chars like `发`, `马`, `东`, `风` exist)
-    has_excl_trad = _has_exclusive_traditional_char(pre)
+    # Check script BEFORE variant normalization so glyphs like `别->別` don't mask Simplified input!
+    has_excl_trad = _has_exclusive_traditional_char(cleaned)
     has_excl_simp = any(
-        (c not in AMBIGUOUS_SIMP_CHARS) and (_S2T.convert(c) != c)
-        for c in pre
+        (c not in AMBIGUOUS_SIMP_CHARS)
+        and (normalize_trad_variants(_S2T.convert(c)) != normalize_trad_variants(c))
+        for c in cleaned
     )
 
+    pre = normalize_trad_variants(cleaned)
     if has_excl_trad and not has_excl_simp:
-        return normalize_trad_variants(pre), []
+        return pre, []
 
     # Input is Simplified (or all-shared characters containing ambiguous chars like "不畏浮云遮望眼"):
     # First run phrase-level OpenCC s2t for unambiguous characters, while explicitly disambiguating 1-to-many chars.
@@ -321,7 +297,11 @@ def normalize_query_to_trad(raw_query: str) -> tuple[str, list[str]]:
 
     target_ambig = {"云", "干", "发", "谷", "只", "余", "里", "后", "叶"}
     for i, orig_ch in enumerate(pre):
-        if orig_ch in target_ambig:
+        if has_excl_trad and orig_ch in AMBIGUOUS_SIMP_CHARS:
+            # Mixed-script input: convert only the Simplified-only chars while keeping already-valid
+            # Traditional shared characters (`岩/斗/采/里/云/干`) exactly as written!
+            chars_out[i] = orig_ch
+        elif orig_ch in target_ambig:
             chosen, note = _disambiguate_one_char(orig_ch, i, pre, "".join(chars_out))
             chars_out[i] = chosen
             if note:
