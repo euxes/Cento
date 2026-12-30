@@ -7,7 +7,10 @@ import {
   EXPLAIN_PRESETS,
   formatPoeticTag,
   formatRelationBadge,
+  formatScorePoints,
+  formatTierLabel,
   formatTierTitle,
+  humanizeDiagnostic,
   isSuspectDefect,
   relationBadgeKind,
   uiText,
@@ -108,6 +111,41 @@ const formula = computed(() => {
   return computeFormulaTerms(result.value, props.alpha, props.wt, props.wd, props.wb)
 })
 
+const tailBannerText = computed(() => {
+  const r = result.value
+  if (!r) return ''
+  if (r.tail_diagnostic) {
+    return humanizeDiagnostic(r.tail_diagnostic, props.script)
+  }
+  if (!r.tail_tone_valid) {
+    return uiText(
+      '尾字失對：上下聯末字平仄未合「上仄下平」古音定格。',
+      '尾字失对：上下联末字平仄未合“上仄下平”古音定格。',
+      props.script
+    )
+  }
+  return ''
+})
+
+const deduplicatedDiagnostics = computed<string[]>(() => {
+  const r = result.value
+  if (!r || !r.diagnostics || r.diagnostics.length === 0) return []
+  const tailRaw = (r.tail_diagnostic || '').trim()
+  const banner = tailBannerText.value
+  const seen = new Set<string>()
+  if (banner) seen.add(banner)
+  const out: string[] = []
+  for (const raw of r.diagnostics) {
+    if (tailRaw && raw.trim() === tailRaw) continue
+    const humanized = humanizeDiagnostic(raw, props.script)
+    if (humanized && !seen.has(humanized)) {
+      seen.add(humanized)
+      out.push(humanized)
+    }
+  }
+  return out
+})
+
 const alreadyInBasket = computed(() => {
   if (!result.value) return false
   return props.isSavedFn(result.value.up_text_trad, result.value.down_text_trad)
@@ -126,7 +164,7 @@ function relationBadgeClass(tag: string): string {
   <div class="tab-panel-body" data-testid="free-evaluator-panel">
     <div class="panel-box">
       <h3 class="section-heading">
-        <span>{{ uiText('雙句自由評聯器', '双句自由评联器', script) }}</span>
+        <span>{{ uiText('雙句自由評聯', '双句自由评联', script) }}</span>
         <button type="button" class="secondary-btn" @click="swapLines">
           {{ uiText('⇅ 交換上下聯', '⇅ 交换上下联', script) }}
         </button>
@@ -176,8 +214,8 @@ function relationBadgeClass(tag: string): string {
           >
             {{
               loading
-                ? uiText('正在畫像與交叉診斷…', '正在画像与交叉诊断…', script)
-                : uiText('開始評聯診斷', '开始评联诊断', script)
+                ? uiText('正在推敲平仄與對仗…', '正在推敲平仄与对仗…', script)
+                : uiText('品評此聯', '品评此联', script)
             }}
           </button>
         </div>
@@ -194,7 +232,7 @@ function relationBadgeClass(tag: string): string {
 
       <div style="margin-top: 10px">
         <div style="font-size: 0.75rem; color: var(--text-muted); margin-bottom: 5px">
-          {{ uiText('名聯典範試評（點擊即測）：', '名联典范试评（点击即测）：', script) }}
+          {{ uiText('名聯示例（點擊即評）：', '名联示例（点击即评）：', script) }}
         </div>
         <div class="preset-group">
           <button
@@ -202,6 +240,7 @@ function relationBadgeClass(tag: string): string {
             :key="p.upTrad"
             type="button"
             class="preset-pill"
+            :title="script === 'trad' ? p.tagTrad : p.tagSimp"
             data-testid="explain-preset-pill"
             @click="
               applyPreset(
@@ -212,8 +251,8 @@ function relationBadgeClass(tag: string): string {
           >
             {{
               script === 'trad'
-                ? `${p.upTrad} / ${p.downTrad}`
-                : `${p.upSimp} / ${p.downSimp}`
+                ? `${p.upTrad} ／ ${p.downTrad}`
+                : `${p.upSimp} ／ ${p.downSimp}`
             }}
           </button>
         </div>
@@ -226,10 +265,10 @@ function relationBadgeClass(tag: string): string {
         <div class="card-top-row">
           <div class="rank-score-group">
             <span style="font-size: 0.8rem; font-weight: 700">
-              {{ uiText('綜合評分', '综合评分', script) }}
+              {{ uiText('契合評分', '契合评分', script) }}
             </span>
             <span class="total-score-pill" data-testid="explain-total-score">
-              {{ formula.score.toFixed(3) }}
+              {{ formatScorePoints(formula.score) }} {{ uiText('分', '分', script) }}
             </span>
           </div>
 
@@ -242,8 +281,12 @@ function relationBadgeClass(tag: string): string {
             >
               {{ formatPoeticTag(st, script) }}
             </span>
-            <span class="poetic-badge badge-tier" data-testid="explain-badge-tier">
-              {{ formatTierTitle(result.tier, script) }}
+            <span
+              class="poetic-badge badge-tier"
+              :title="formatTierTitle(result.tier, script)"
+              data-testid="explain-badge-tier"
+            >
+              {{ formatTierLabel(result.tier, script) }}
             </span>
             <span
               v-for="df in result.defects"
@@ -257,17 +300,14 @@ function relationBadgeClass(tag: string): string {
           </div>
         </div>
 
-        <!-- Tail tone or poetic diagnostic alert -->
+        <!-- Single Deduplicated Tail Tone Alert -->
         <div
-          v-if="!result.tail_tone_valid || result.tail_diagnostic"
+          v-if="tailBannerText"
           class="validation-msg"
           style="margin-bottom: 9px"
           data-testid="explain-tail-diagnostic"
         >
-          {{
-            result.tail_diagnostic ||
-            uiText('尾字聲律提示：未合「上仄下平」古音規範', '尾字声律提示：未合“上仄下平”古音规范', script)
-          }}
+          {{ tailBannerText }}
         </div>
 
         <CharAlignmentGrid
@@ -276,14 +316,15 @@ function relationBadgeClass(tag: string): string {
           candidate-role="pair"
         />
 
+        <!-- Humanized Bilingual Poetic Commentary -->
         <div
-          v-if="result.diagnostics && result.diagnostics.length > 0"
-          style="margin-top: 9px; display: flex; flex-direction: column; gap: 4px"
+          v-if="deduplicatedDiagnostics.length > 0"
+          style="margin-top: 9px; display: flex; flex-direction: column; gap: 5px"
         >
           <div
-            v-for="(diag, dIdx) in result.diagnostics"
+            v-for="(diag, dIdx) in deduplicatedDiagnostics"
             :key="`diag-${dIdx}`"
-            style="font-size: 0.78rem; color: var(--text-secondary)"
+            style="font-size: 0.8rem; color: var(--text-secondary); line-height: 1.55"
           >
             • {{ diag }}
           </div>
@@ -295,21 +336,30 @@ function relationBadgeClass(tag: string): string {
             :key="`ex-rel-${cell.pos}`"
             class="rel-detail-row"
           >
-            <span style="font-family: var(--font-mono); color: var(--text-muted)">
-              #{{ cell.pos + 1 }}
+            <span style="font-size: 0.74rem; color: var(--text-muted); white-space: nowrap">
+              {{ uiText(`第${cell.pos + 1}字`, `第${cell.pos + 1}字`, script) }}
             </span>
-            <strong style="font-family: var(--font-serif)">
+            <strong style="font-family: var(--font-serif); font-size: 0.94rem; white-space: nowrap">
               {{
                 script === 'trad'
-                  ? `${cell.up_char_trad} / ${cell.down_char_trad}`
-                  : `${cell.up_char_simp} / ${cell.down_char_simp}`
+                  ? `${cell.up_char_trad}／${cell.down_char_trad}`
+                  : `${cell.up_char_simp}／${cell.down_char_simp}`
               }}
             </strong>
-            <span style="font-size: 0.74rem; color: var(--text-secondary)">
+            <span
+              style="
+                font-size: 0.74rem;
+                color: var(--text-secondary);
+                min-width: 0;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+              "
+            >
               {{
                 script === 'trad'
-                  ? `${cell.up_label_trad} ↔ ${cell.down_label_trad}`
-                  : `${cell.up_label_simp} ↔ ${cell.down_label_simp}`
+                  ? `${cell.up_label_trad} · ${cell.down_label_trad}`
+                  : `${cell.up_label_simp} · ${cell.down_label_simp}`
               }}
             </span>
             <span
@@ -318,7 +368,9 @@ function relationBadgeClass(tag: string): string {
             >
               {{ formatRelationBadge(cell, script) }}
             </span>
-            <span v-else style="font-size: 0.73rem; color: var(--text-muted)">—</span>
+            <span v-else style="font-size: 0.73rem; color: var(--text-muted); white-space: nowrap">
+              {{ cell.upos_match ? uiText('詞性相稱', '词性相称', script) : '—' }}
+            </span>
           </div>
         </div>
 

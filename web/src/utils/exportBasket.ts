@@ -1,5 +1,11 @@
 import type { BasketItem, ScoredCandidate, ScriptMode } from '../types'
-import { formatPoeticTag, normalizeDynastyLabel, uiText } from './poetics'
+import {
+  formatPoeticTag,
+  formatScorePoints,
+  formatTierLabel,
+  normalizeDynastyLabel,
+  uiText,
+} from './poetics'
 
 const BASKET_STORAGE_KEY = 'cento_basket_v1'
 
@@ -90,7 +96,7 @@ export function formatBasketMarkdown(items: BasketItem[], script: ScriptMode): s
     const poemTitle = script === 'trad' ? item.titleTrad : item.titleSimp
     const dyn = item.dynasty ? `[${normalizeDynastyLabel(item.dynasty, script)}] ` : ''
     const tags = [
-      item.tier,
+      formatTierLabel(item.tier, script),
       ...item.styles.map((s) => formatPoeticTag(s, script)),
       ...item.defects.map((d) => formatPoeticTag(d, script)),
     ].join(' · ')
@@ -99,7 +105,9 @@ export function formatBasketMarkdown(items: BasketItem[], script: ScriptMode): s
     if (author || poemTitle) {
       lines.push(`- **${uiText('配句出處', '配句出处', script)}**：${dyn}${author}${poemTitle ? `《${poemTitle}》` : ''}`)
     }
-    lines.push(`- **${uiText('格律評定', '格律评定', script)}**：${tags}（Score: ${item.score.toFixed(3)}）`)
+    lines.push(
+      `- **${uiText('格律評定', '格律评定', script)}**：${tags}（${uiText('契合度', '契合度', script)} ${formatScorePoints(item.score)} ${uiText('分', '分', script)}）`
+    )
     if (item.note.trim()) {
       lines.push(`- **${uiText('創作題記', '创作题记', script)}**：${item.note.trim()}`)
     }

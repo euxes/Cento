@@ -4,12 +4,17 @@ import type { LineDetailResponse, RankedCandidate, ScriptMode } from '../types'
 import { fetchLineDetail, getCachedLineDetail } from '../utils/api'
 import {
   computeFormulaTerms,
+  formatLvsuiCategory,
   formatPoeticTag,
   formatRelationBadge,
+  formatScorePoints,
+  formatTierLabel,
   formatTierTitle,
+  isCleanClassicalVolume,
   isSuspectDefect,
   normalizeDynastyLabel,
   relationBadgeKind,
+  toneCharLabel,
   uiText,
 } from '../utils/poetics'
 import CharAlignmentGrid from './CharAlignmentGrid.vue'
@@ -63,7 +68,7 @@ async function loadPoemContext(lineId: number): Promise<void> {
     lineError.value =
       err instanceof Error
         ? err.message
-        : uiText('原詩上下文載入失敗', '原诗上下文载入失败', props.script)
+        : uiText('原詩載入失敗', '原诗载入失败', props.script)
   } finally {
     if (detailAbort === controller) {
       loadingLine.value = false
@@ -102,6 +107,14 @@ function relationBadgeClass(tag: string): string {
   if (kind === 'synonym') return 'poetic-badge badge-defect'
   return 'poetic-badge badge-tier'
 }
+
+function formatVariantSource(src: string): string {
+  const s = (src || '').trim()
+  if (!s || /siku|wikisource|lvsui/i.test(s)) {
+    return uiText('四庫全書本《瀛奎律髓》', '四库全书本《瀛奎律髓》', props.script)
+  }
+  return s
+}
 </script>
 
 <template>
@@ -110,11 +123,11 @@ function relationBadgeClass(tag: string): string {
       <h3 class="section-heading">
         {{ uiText('逐字對仗詳解', '逐字对仗详解', script) }}
       </h3>
-      <p style="margin: 0; font-size: 0.84rem; color: var(--text-secondary)">
+      <p style="margin: 0; font-size: 0.84rem; color: var(--text-secondary); line-height: 1.65">
         {{
           uiText(
-            '請於左側輸入五/七言詩句或點選典範錨點，點擊任意候選卡片即可零延遲檢視逐字對位關係、有界正定評分拆解與《瀛奎律髓》原詩校注。',
-            '请于左侧输入五/七言诗句或点选典范锚点，点击任意候选卡片即可零延迟检视逐字对位关系、有界正定评分拆解与《瀛奎律髓》原诗校注。',
+            '請於左側輸入五言或七言詩句（或點選示例名句），點擊任一候選詩聯，即可查看逐字對仗析義、評聯細項與《瀛奎律髓》原詩評注。',
+            '请于左侧输入五言或七言诗句（或点选示例名句），点击任一候选诗联，即可查看逐字对仗析义、评联细项与《瀛奎律髓》原诗评注。',
             script
           )
         }}
@@ -125,7 +138,7 @@ function relationBadgeClass(tag: string): string {
       <!-- Summary & Quick Actions -->
       <div class="panel-box">
         <div class="section-heading">
-          <span>
+          <span style="font-family: var(--font-serif); font-size: 0.96rem">
             {{
               script === 'trad'
                 ? `${candidate.up_text_trad} ／ ${candidate.down_text_trad}`
@@ -145,8 +158,11 @@ function relationBadgeClass(tag: string): string {
           >
             {{ formatPoeticTag(st, script) }}
           </span>
-          <span class="poetic-badge badge-tier">
-            {{ formatTierTitle(candidate.tier, script) }}
+          <span
+            class="poetic-badge badge-tier"
+            :title="formatTierTitle(candidate.tier, script)"
+          >
+            {{ formatTierLabel(candidate.tier, script) }}
           </span>
           <span
             v-for="df in candidate.defects"
@@ -172,8 +188,8 @@ function relationBadgeClass(tag: string): string {
           >
             {{
               inBasket
-                ? uiText('✓ 已收錄集句籃', '✓ 已收录集句篮', script)
-                : uiText('+ 加入集句籃', '+ 加入集句篮', script)
+                ? uiText('✓ 已在集句籃', '✓ 已在集句篮', script)
+                : uiText('+ 收入集句籃', '+ 收入集句篮', script)
             }}
           </button>
           <button
@@ -187,15 +203,15 @@ function relationBadgeClass(tag: string): string {
               )
             "
           >
-            {{ uiText('送入自由評聯器推敲', '送入自由评联器推敲', script) }}
+            {{ uiText('送入自由評聯推敲', '送入自由评联推敲', script) }}
           </button>
         </div>
       </div>
 
-      <!-- Per-Character Alignment Relation Breakdown (0ms Zero-Network) -->
+      <!-- Per-Character Alignment Relation Breakdown -->
       <div class="panel-box" data-testid="alignment-breakdown">
         <h3 class="section-heading">
-          <span>{{ uiText('逐位詞性·義類與關係裁決', '逐位词性·义类与关系裁决', script) }}</span>
+          <span>{{ uiText('逐字對仗析義', '逐字对仗析义', script) }}</span>
         </h3>
         <div class="rel-detail-list">
           <div
@@ -203,23 +219,32 @@ function relationBadgeClass(tag: string): string {
             :key="`rel-${cell.pos}`"
             class="rel-detail-row"
           >
-            <span style="font-family: var(--font-mono); color: var(--text-muted)">
-              #{{ cell.pos + 1 }}
+            <span style="font-size: 0.74rem; color: var(--text-muted); white-space: nowrap">
+              {{ uiText(`第${cell.pos + 1}字`, `第${cell.pos + 1}字`, script) }}
             </span>
-            <strong style="font-family: var(--font-serif); font-size: 0.96rem">
+            <strong style="font-family: var(--font-serif); font-size: 0.94rem; white-space: nowrap">
               {{
                 script === 'trad'
-                  ? `${cell.up_char_trad} / ${cell.down_char_trad}`
-                  : `${cell.up_char_simp} / ${cell.down_char_simp}`
+                  ? `${cell.up_char_trad}／${cell.down_char_trad}`
+                  : `${cell.up_char_simp}／${cell.down_char_simp}`
               }}
             </strong>
-            <span style="color: var(--text-secondary); font-size: 0.75rem">
+            <span
+              style="
+                color: var(--text-secondary);
+                font-size: 0.74rem;
+                min-width: 0;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+              "
+              :title="`${script === 'trad' ? cell.up_label_trad : cell.up_label_simp} 對 ${script === 'trad' ? cell.down_label_trad : cell.down_label_simp}（${toneCharLabel(cell.up_tone, cell.up_tone_symbol)}對${toneCharLabel(cell.down_tone, cell.down_tone_symbol)}）`"
+            >
               {{
                 script === 'trad'
-                  ? `${cell.up_label_trad} ↔ ${cell.down_label_trad}`
-                  : `${cell.up_label_simp} ↔ ${cell.down_label_simp}`
+                  ? `${cell.up_label_trad} · ${cell.down_label_trad}`
+                  : `${cell.up_label_simp} · ${cell.down_label_simp}`
               }}
-              ({{ cell.up_tone_symbol }}/{{ cell.down_tone_symbol }})
             </span>
             <span
               v-if="cell.relation_tag"
@@ -228,81 +253,83 @@ function relationBadgeClass(tag: string): string {
             >
               {{ formatRelationBadge(cell, script) }}
             </span>
-            <span v-else style="font-size: 0.73rem; color: var(--text-muted)">
+            <span v-else style="font-size: 0.73rem; color: var(--text-muted); white-space: nowrap">
               {{ cell.upos_match ? uiText('詞性相稱', '词性相称', script) : '—' }}
             </span>
           </div>
         </div>
       </div>
 
-      <!-- Bounded Positive Composite Formula Term Bars -->
+      <!-- Literary Evaluation Breakdown (No Math Formulas) -->
       <div v-if="formula" class="panel-box" data-testid="formula-breakdown">
         <h3 class="section-heading">
-          <span>{{ uiText('有界正定評分拆解', '有界正定评分拆解', script) }}</span>
-          <span class="slider-value">{{ formula.score.toFixed(4) }}</span>
+          <span>{{ uiText('評聯細項解析', '评联细项解析', script) }}</span>
+          <span class="slider-value">
+            {{ uiText('契合度', '契合度', script) }} {{ formatScorePoints(formula.score) }} {{ uiText('分', '分', script) }}
+          </span>
         </h3>
 
         <div class="formula-row">
-          <span>{{ uiText('句法對齊 S_syn', '句法对齐 S_syn', script) }}</span>
+          <span>{{ uiText('句式結構對稱', '句式结构对称', script) }}</span>
           <div class="formula-track">
             <div class="formula-fill" :style="{ width: pct(candidate.s_syn) }"></div>
           </div>
-          <span class="formula-val">{{ candidate.s_syn.toFixed(3) }}</span>
+          <span class="formula-val">{{ Math.round(candidate.s_syn * 100) }}%</span>
         </div>
 
         <div class="formula-row">
-          <span>{{ uiText('義類相稱 S_sem', '义类相称 S_sem', script) }}</span>
+          <span>{{ uiText('名物義類相稱', '名物义类相称', script) }}</span>
           <div class="formula-track">
             <div class="formula-fill" :style="{ width: pct(candidate.s_sem) }"></div>
           </div>
-          <span class="formula-val">{{ candidate.s_sem.toFixed(3) }}</span>
+          <span class="formula-val">{{ Math.round(candidate.s_sem * 100) }}%</span>
         </div>
 
         <div class="formula-row">
-          <span>{{ uiText('複字回環加成', '复字回环加成', script) }}</span>
-          <div class="formula-track">
-            <div class="formula-fill good" :style="{ width: pct(candidate.topo_bonus, 0.16) }"></div>
-          </div>
-          <span class="formula-val">+{{ candidate.topo_bonus.toFixed(3) }}</span>
-        </div>
-
-        <div class="formula-row">
-          <span>{{ uiText('聲律係數 γ^w_t', '声律系数 γ^w_t', script) }}</span>
+          <span>{{ uiText('平仄聲律諧和', '平仄声律谐和', script) }}</span>
           <div class="formula-track">
             <div class="formula-fill" :style="{ width: pct(formula.toneFactor) }"></div>
           </div>
-          <span class="formula-val">×{{ formula.toneFactor.toFixed(3) }}</span>
+          <span class="formula-val">{{ Math.round(formula.toneFactor * 100) }}%</span>
         </div>
 
         <div class="formula-row">
-          <span>{{ uiText('無瑕係數 1-w_d·Σδ', '无瑕系数 1-w_d·Σδ', script) }}</span>
+          <span>{{ uiText('用字避忌無瑕', '用字避忌无瑕', script) }}</span>
           <div class="formula-track">
             <div
               class="formula-fill"
-              :class="{ warn: formula.defectFactor < 0.7 }"
+              :class="{ warn: formula.defectFactor < 0.75 }"
               :style="{ width: pct(formula.defectFactor) }"
             ></div>
           </div>
-          <span class="formula-val">×{{ formula.defectFactor.toFixed(3) }}</span>
+          <span class="formula-val">{{ Math.round(formula.defectFactor * 100) }}%</span>
         </div>
 
-        <div class="formula-row">
-          <span>{{ uiText('反對正向激勵', '反对正向激励', script) }}</span>
+        <div v-if="candidate.topo_bonus > 0" class="formula-row">
+          <span>{{ uiText('疊字回環巧對', '叠字回环巧对', script) }}</span>
+          <div class="formula-track">
+            <div class="formula-fill good" :style="{ width: pct(candidate.topo_bonus, 0.12) }"></div>
+          </div>
+          <span class="formula-val">{{ uiText('佳妙加成', '佳妙加成', script) }}</span>
+        </div>
+
+        <div v-if="formula.antiTerm > 0.005" class="formula-row">
+          <span>{{ uiText('反意相成妙對', '反意相成妙对', script) }}</span>
           <div class="formula-track">
             <div class="formula-fill good" :style="{ width: pct(formula.antiTerm, 0.08) }"></div>
           </div>
-          <span class="formula-val">+{{ formula.antiTerm.toFixed(3) }}</span>
+          <span class="formula-val">{{ uiText('佳妙加成', '佳妙加成', script) }}</span>
         </div>
       </div>
 
       <!-- Source Poem Full Context + Fang Hui Yingkui Lvsui + Siku Variants -->
       <div class="panel-box" data-testid="poem-context-box">
         <h3 class="section-heading">
-          <span>{{ uiText('原詩全文與《瀛奎律髓》校注', '原诗全文与《瀛奎律髓》校注', script) }}</span>
+          <span>{{ uiText('原詩全文與《瀛奎律髓》評注', '原诗全文与《瀛奎律髓》评注', script) }}</span>
         </h3>
 
         <div v-if="loadingLine" style="font-size: 0.82rem; color: var(--text-muted)">
-          {{ uiText('正在調閱原詩卷次與四庫異文…', '正在调阅原诗卷次与四库异文…', script) }}
+          {{ uiText('正在調閱原詩全文與版本異文…', '正在调阅原诗全文与版本异文…', script) }}
         </div>
 
         <div v-else-if="lineError" class="validation-msg">
@@ -318,14 +345,17 @@ function relationBadgeClass(tag: string): string {
         </div>
 
         <template v-else-if="lineDetail">
-          <div style="font-size: 0.82rem; color: var(--text-secondary); margin-bottom: 8px">
+          <div style="font-size: 0.84rem; color: var(--text-secondary); margin-bottom: 8px">
             <strong>
               [{{ normalizeDynastyLabel(lineDetail.dynasty, script) }}]
               {{ script === 'trad' ? lineDetail.author : lineDetail.author_simp || lineDetail.author }}
               《{{ script === 'trad' ? lineDetail.title : lineDetail.title_simp || lineDetail.title }}》
             </strong>
-            <span v-if="lineDetail.volume" style="margin-left: 6px; color: var(--text-muted)">
-              ({{ lineDetail.volume }})
+            <span
+              v-if="isCleanClassicalVolume(lineDetail.volume)"
+              style="margin-left: 6px; color: var(--text-muted)"
+            >
+              （{{ lineDetail.volume }}）
             </span>
           </div>
 
@@ -347,14 +377,14 @@ function relationBadgeClass(tag: string): string {
             data-testid="line-variants-box"
           >
             <div style="font-size: 0.78rem; font-weight: 700; margin-bottom: 4px">
-              {{ uiText('四庫本異文對照', '四库本异文对照', script) }}
+              {{ uiText('版本異文對照', '版本异文对照', script) }}
             </div>
             <div
               v-for="(v, vIdx) in lineDetail.variants"
               :key="`var-${vIdx}`"
               class="ambig-note"
             >
-              <strong>{{ v.source }}：</strong>
+              <strong>{{ formatVariantSource(v.source) }}：</strong>
               <span style="font-family: var(--font-serif)">
                 {{ script === 'trad' ? v.variant_text_trad : v.variant_text_simp || v.variant_text_trad }}
               </span>
@@ -370,8 +400,8 @@ function relationBadgeClass(tag: string): string {
             <div style="font-weight: 700; color: var(--text-primary); margin-bottom: 3px">
               {{
                 uiText(
-                  `元·方回《瀛奎律髓》卷 ${lineDetail.lvsui_info.volume} · ${lineDetail.lvsui_info.category}`,
-                  `元·方回《瀛奎律髓》卷 ${lineDetail.lvsui_info.volume} · ${lineDetail.lvsui_info.category}`,
+                  `元·方回《瀛奎律髓》卷 ${lineDetail.lvsui_info.volume} · ${formatLvsuiCategory(lineDetail.lvsui_info.category, script)}`,
+                  `元·方回《瀛奎律髓》卷 ${lineDetail.lvsui_info.volume} · ${formatLvsuiCategory(lineDetail.lvsui_info.category, script)}`,
                   script
                 )
               }}

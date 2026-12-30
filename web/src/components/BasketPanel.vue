@@ -8,7 +8,14 @@ import {
   formatBasketTxt,
   formatSingleCoupletCopy,
 } from '../utils/exportBasket'
-import { formatPoeticTag, isSuspectDefect, normalizeDynastyLabel, uiText } from '../utils/poetics'
+import {
+  formatPoeticTag,
+  formatTierLabel,
+  formatTierTitle,
+  isSuspectDefect,
+  normalizeDynastyLabel,
+  uiText,
+} from '../utils/poetics'
 
 const props = defineProps<{
   items: BasketItem[]
@@ -65,14 +72,7 @@ function handleExport(kind: 'md' | 'txt' | 'json'): void {
   }
 }
 
-function handleClearClick(): void {
-  if (!confirmClear.value) {
-    confirmClear.value = true
-    setTimeout(() => {
-      confirmClear.value = false
-    }, 3000)
-    return
-  }
+function confirmClearAll(): void {
   confirmClear.value = false
   emit('clearAll')
 }
@@ -85,18 +85,33 @@ function handleClearClick(): void {
         <span>
           {{ uiText('集句籃詩箋', '集句篮诗笺', script) }}（{{ items.length }}）
         </span>
-        <button
-          v-if="items.length > 0"
-          type="button"
-          class="secondary-btn"
-          @click="handleClearClick"
-        >
-          {{
-            confirmClear
-              ? uiText('確認清空？', '确认清空？', script)
-              : uiText('清空', '清空', script)
-          }}
-        </button>
+        <div v-if="items.length > 0" style="display: inline-flex; gap: 5px">
+          <template v-if="confirmClear">
+            <button
+              type="button"
+              class="secondary-btn"
+              style="color: var(--badge-defect-fg); border-color: var(--badge-defect-border)"
+              @click="confirmClearAll"
+            >
+              {{ uiText('確認清空', '确认清空', script) }}
+            </button>
+            <button
+              type="button"
+              class="secondary-btn"
+              @click="confirmClear = false"
+            >
+              {{ uiText('取消', '取消', script) }}
+            </button>
+          </template>
+          <button
+            v-else
+            type="button"
+            class="secondary-btn"
+            @click="confirmClear = true"
+          >
+            {{ uiText('清空', '清空', script) }}
+          </button>
+        </div>
       </div>
 
       <div
@@ -118,18 +133,18 @@ function handleClearClick(): void {
         <button
           type="button"
           class="secondary-btn"
-          data-testid="export-md-btn"
-          @click="handleExport('md')"
+          data-testid="export-txt-btn"
+          @click="handleExport('txt')"
         >
-          {{ uiText('導出 .md', '导出 .md', script) }}
+          {{ uiText('下載詩箋', '下载诗笺', script) }}
         </button>
         <button
           type="button"
           class="secondary-btn"
-          data-testid="export-txt-btn"
-          @click="handleExport('txt')"
+          data-testid="export-md-btn"
+          @click="handleExport('md')"
         >
-          {{ uiText('導出 .txt', '导出 .txt', script) }}
+          {{ uiText('下載文稿', '下载文稿', script) }}
         </button>
         <button
           type="button"
@@ -137,18 +152,18 @@ function handleClearClick(): void {
           data-testid="export-json-btn"
           @click="handleExport('json')"
         >
-          {{ uiText('導出 .json', '导出 .json', script) }}
+          {{ uiText('備份收藏', '备份收藏', script) }}
         </button>
       </div>
 
       <p
         v-else
-        style="margin: 4px 0 0; font-size: 0.83rem; color: var(--text-secondary)"
+        style="margin: 4px 0 0; font-size: 0.83rem; color: var(--text-secondary); line-height: 1.65"
       >
         {{
           uiText(
-            '集句籃尚無收藏。於檢索結果流或自由評聯器點擊「+ 集句籃」，即可收錄佳對、批註創作題記並導出詩箋。',
-            '集句篮尚无收藏。于检索结果流或自由评联器点击“+ 集句篮”，即可收录佳对、批注创作题记并导出诗笺。',
+            '集句籃尚無收藏。於檢索結果或自由評聯中點擊「+ 收入集句籃」，即可收錄心儀佳對、批註創作題記並下載詩箋。',
+            '集句篮尚无收藏。于检索结果或自由评联中点击“+ 收入集句篮”，即可收录心仪佳对、批注创作题记并下载诗笺。',
             script
           )
         }}
@@ -174,7 +189,12 @@ function handleClearClick(): void {
       </div>
 
       <div class="badges-wrap" style="margin-bottom: 6px">
-        <span class="poetic-badge badge-tier">{{ item.tier }}</span>
+        <span
+          class="poetic-badge badge-tier"
+          :title="formatTierTitle(item.tier, script)"
+        >
+          {{ formatTierLabel(item.tier, script) }}
+        </span>
         <span
           v-for="st in item.styles"
           :key="`bs-st-${st}`"
@@ -208,7 +228,7 @@ function handleClearClick(): void {
           :for="`note-${item.id}`"
           style="display: block; font-size: 0.74rem; color: var(--text-muted); margin-bottom: 2px"
         >
-          {{ uiText('創作題記 / 備註', '创作题记 / 备注', script) }}
+          {{ uiText('創作題記', '创作题记', script) }}
         </label>
         <input
           :id="`note-${item.id}`"
@@ -232,7 +252,7 @@ function handleClearClick(): void {
           {{
             copiedId === item.id
               ? uiText('✓ 已複製', '✓ 已复制', script)
-              : uiText('複製', '复制', script)
+              : uiText('複製詩聯', '复制诗联', script)
           }}
         </button>
         <button

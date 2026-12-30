@@ -3,6 +3,8 @@ import { computed } from 'vue'
 import type { RankedCandidate, ScriptMode } from '../types'
 import {
   formatPoeticTag,
+  formatScorePoints,
+  formatTierLabel,
   formatTierTitle,
   isSuspectDefect,
   normalizeDynastyLabel,
@@ -23,9 +25,11 @@ const emit = defineEmits<{
   toggleBasket: [candidate: RankedCandidate]
 }>()
 
+const displayPoints = computed(() => formatScorePoints(props.candidate.live_score))
+
 const scoreBarWidth = computed(() => {
-  const clamped = Math.max(0, Math.min(1.08, props.candidate.live_score))
-  return `${Math.round((clamped / 1.08) * 100)}%`
+  const pts = Math.max(0, Math.min(100, Number(displayPoints.value)))
+  return `${Math.round(pts)}%`
 })
 
 const displayAuthor = computed(() =>
@@ -50,7 +54,7 @@ const displayDynasty = computed(() =>
     class="candidate-card"
     :class="{ selected }"
     tabindex="0"
-    :aria-label="`${uiText('候選第', '候选第', script)} ${rank} ${uiText('名', '名', script)} ${script === 'trad' ? candidate.text_trad : candidate.text_simp}`"
+    :aria-label="`${uiText('候選第', '候选第', script)} ${rank} ${uiText('副', '副', script)} ${script === 'trad' ? candidate.text_trad : candidate.text_simp}`"
     data-testid="candidate-card"
     :data-line-id="candidate.line_id"
     @click="emit('select', candidate)"
@@ -59,8 +63,12 @@ const displayDynasty = computed(() =>
     <div class="card-top-row">
       <div class="rank-score-group">
         <span class="rank-num">#{{ rank }}</span>
-        <span class="total-score-pill" data-testid="card-live-score">
-          {{ candidate.live_score.toFixed(3) }}
+        <span
+          class="total-score-pill"
+          :title="uiText('對仗契合度評分（滿分 100）', '对仗契合度评分（满分 100）', script)"
+          data-testid="card-live-score"
+        >
+          {{ displayPoints }} {{ uiText('分', '分', script) }}
         </span>
         <div class="mini-score-track" aria-hidden="true">
           <div class="mini-score-fill" :style="{ width: scoreBarWidth }"></div>
@@ -90,7 +98,7 @@ const displayDynasty = computed(() =>
           :title="formatTierTitle(candidate.tier, script)"
           data-testid="badge-tier"
         >
-          {{ candidate.tier }}
+          {{ formatTierLabel(candidate.tier, script) }}
         </span>
 
         <span
@@ -125,7 +133,10 @@ const displayDynasty = computed(() =>
     />
 
     <div class="card-footer-row">
-      <div class="source-citation">
+      <div
+        class="source-citation"
+        :title="`[${displayDynasty}] ${displayAuthor}《${displayTitle}》`"
+      >
         <span>
           [{{ displayDynasty }}] {{ displayAuthor }}《{{ displayTitle }}》
         </span>
@@ -143,8 +154,8 @@ const displayDynasty = computed(() =>
       >
         {{
           inBasket
-            ? uiText('✓ 已入籃', '✓ 已入篮', script)
-            : uiText('+ 集句籃', '+ 集句篮', script)
+            ? uiText('✓ 已在集句籃', '✓ 已在集句篮', script)
+            : uiText('+ 收入集句籃', '+ 收入集句篮', script)
         }}
       </button>
     </div>

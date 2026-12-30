@@ -27,11 +27,19 @@ import {
   saveBasketToStorage,
 } from './utils/exportBasket'
 import {
+  compactPosLabel,
   DEFAULT_WEIGHTS,
+  describeAlphaSlider,
+  describeDefectSlider,
+  describeToneSlider,
+  formatMeterAndRhythm,
+  formatTierLabel,
+  formatTierTitle,
   isFullHezhang,
   matchesDynastyFilter,
   rerankCandidatesInMemory,
   SEARCH_PRESETS,
+  toneCharLabel,
   uiText,
   validateVerseInput,
 } from './utils/poetics'
@@ -46,9 +54,20 @@ const theme = ref<ThemeMode>(
 const rightTab = ref<RightTab>('inspect')
 const mobilePane = ref<MobilePane>('feed')
 
+const feedScrollRef = ref<HTMLElement | null>(null)
+const workbenchScrollRef = ref<HTMLElement | null>(null)
+
+function syncDocumentMeta(mode: ScriptMode): void {
+  document.documentElement.lang = mode === 'trad' ? 'zh-Hant' : 'zh-Hans'
+  document.title =
+    mode === 'trad'
+      ? '集句 · Cento — 全唐詩全宋詩集句尋對與評聯雅集'
+      : '集句 · Cento — 全唐诗全宋诗集句寻对与评联雅集'
+}
+
 function setScript(mode: ScriptMode): void {
   script.value = mode
-  document.documentElement.lang = mode === 'trad' ? 'zh-Hant' : 'zh-Hans'
+  syncDocumentMeta(mode)
   try {
     localStorage.setItem('cento_script', mode)
   } catch {
@@ -67,7 +86,7 @@ function toggleTheme(): void {
   }
 }
 
-// Calibration Weights & 3 Live Rerank Sliders
+// Calibration Weights & 3 Preference Sliders
 const calibratedDefaults = ref<WeightsConfig>({ ...DEFAULT_WEIGHTS })
 const alpha = ref<number>(DEFAULT_WEIGHTS.alpha)
 const wt = ref<number>(DEFAULT_WEIGHTS.w_t)
@@ -81,7 +100,7 @@ function resetSlidersToDefault(): void {
   wb.value = calibratedDefaults.value.w_b
 }
 
-// Query & SSE Stream State
+// Query & Stream State
 const queryInput = ref('')
 const flipRole = ref(false)
 const searching = ref(false)
@@ -92,10 +111,8 @@ const profileData = shallowRef<ProfileEvent | null>(null)
 const recallData = shallowRef<RecallEvent | null>(null)
 const rawCandidates = shallowRef<ScoredCandidate[]>([])
 const degradedMode = ref(false)
-const rerankLatencyMs = ref<number | null>(null)
-const localRerankMs = ref<number>(0)
 
-// Core Cento Filters (both ON by default per §8.3)
+// Core Cento Filters (both ON by default)
 const crossPoemOnly = ref(true)
 const foldFullHezhang = ref(true)
 const dynastyFilter = ref<DynastyFilter>('all')
@@ -107,7 +124,7 @@ const selectedLineId = ref<number | null>(null)
 const explainSeedPair = ref<{ up: string; down: string; nonce: number } | null>(null)
 const serverStats = shallowRef<HealthzResponse | null>(null)
 
-// Basket State (LocalStorage-backed)
+// Basket State
 const basketItems = ref<BasketItem[]>(loadBasketFromStorage())
 const basketIdSet = computed(() => new Set(basketItems.value.map((b) => b.id)))
 
@@ -170,8 +187,18 @@ function cancelPendingSearch(): void {
   }
 }
 
+function resetFeedScroll(): void {
+  if (feedScrollRef.value) {
+    feedScrollRef.value.scrollTop = 0
+  }
+  if (window.scrollY > 0) {
+    window.scrollTo({ top: 0 })
+  }
+}
+
 async function executeSearch(cleanedQuery: string, flip: boolean): Promise<void> {
   cancelPendingSearch()
+  resetFeedScroll()
   lastExecutedKey = `${cleanedQuery}__${flip ? '1' : '0'}`
   searchError.value = null
   searching.value = true
@@ -201,7 +228,6 @@ async function executeSearch(cleanedQuery: string, flip: boolean): Promise<void>
         onRerank(ev) {
           if (controller.signal.aborted) return
           degradedMode.value = Boolean(ev.degraded)
-          rerankLatencyMs.value = ev.latency_ms
           if (ev.weights && typeof ev.weights.w_b === 'number') {
             wb.value = ev.weights.w_b
           }
@@ -215,7 +241,7 @@ async function executeSearch(cleanedQuery: string, flip: boolean): Promise<void>
     if (controller.signal.aborted) return
     streamStage.value = 'error'
     searchError.value =
-      err instanceof Error ? err.message : uiText('檢索服務連接異常', '检索服务连接异常', script.value)
+      err instanceof Error ? err.message : uiText('檢索服務暫時無法連接', '检索服务暂时无法连接', script.value)
   } finally {
     if (activeSearchAbort === controller) {
       searching.value = false
@@ -281,14 +307,11 @@ function handleFlipRole(): void {
   void executeSearch(check.cleaned, flipRole.value)
 }
 
-// <5ms Pure In-Memory Local Rerank over Top-100 (Zero Network Requests!)
+// Instant In-Memory Rerank over Top-100
 const allRankedCandidates = computed<RankedCandidate[]>(() => {
   const list = rawCandidates.value
   if (list.length === 0) return []
-  const t0 = performance.now()
-  const ranked = rerankCandidatesInMemory(list, alpha.value, wt.value, wd.value, wb.value)
-  localRerankMs.value = Number((performance.now() - t0).toFixed(2))
-  return ranked
+  return rerankCandidatesInMemory(list, alpha.value, wt.value, wd.value, wb.value)
 })
 
 const filteredPartition = computed(() => {
@@ -326,7 +349,6 @@ const visibleCandidates = computed<RankedCandidate[]>(() => {
   return showAll100.value ? list : list.slice(0, 30)
 })
 
-// Keep selected candidate synchronized cleanly
 watch(
   () => filteredPartition.value.main,
   (mainList) => {
@@ -356,24 +378,43 @@ function selectCandidateCard(c: RankedCandidate): void {
   selectedLineId.value = c.line_id
   rightTab.value = 'inspect'
   mobilePane.value = 'workbench'
+  if (workbenchScrollRef.value) {
+    workbenchScrollRef.value.scrollTop = 0
+  }
 }
 
 function sendCandidateToExplain(up: string, down: string): void {
   explainSeedPair.value = { up, down, nonce: Date.now() }
   rightTab.value = 'explain'
   mobilePane.value = 'workbench'
+  if (workbenchScrollRef.value) {
+    workbenchScrollRef.value.scrollTop = 0
+  }
 }
 
 const roleBadgeText = computed(() => {
   const p = profileData.value
   if (!p) return ''
   if (p.inferred_role === 'up') {
-    return uiText('仄尾 → 求下聯', '仄尾 → 求下联', script.value)
+    return uiText('仄尾 · 求下聯', '仄尾 · 求下联', script.value)
   }
-  return uiText('平尾 → 求上聯', '平尾 → 求上联', script.value)
+  return uiText('平尾 · 求上聯', '平尾 · 求上联', script.value)
+})
+
+const statusTooltipText = computed(() => {
+  const st = serverStats.value
+  if (!st || !st.corpus) return ''
+  const poems = st.corpus.poems ? st.corpus.poems.toLocaleString() : ''
+  const lines = st.corpus.lines ? st.corpus.lines.toLocaleString() : ''
+  return uiText(
+    `已載入唐宋詩 ${poems} 首 · 五七言 ${lines} 句`,
+    `已载入唐宋诗 ${poems} 首 · 五七言 ${lines} 句`,
+    script.value
+  )
 })
 
 onMounted(() => {
+  syncDocumentMeta(script.value)
   void fetchWeights()
     .then((w) => {
       calibratedDefaults.value = {
@@ -386,7 +427,7 @@ onMounted(() => {
       wb.value = calibratedDefaults.value.w_b
     })
     .catch(() => {
-      // Offline / pre-warmup safe fallback
+      // Offline safe fallback
     })
 
   void fetchStats()
@@ -442,8 +483,8 @@ onBeforeUnmount(() => {
           <span class="brand-subtitle">
             {{
               uiText(
-                '全唐詩全宋詩對偶變換集句檢索與逐字評聯系統',
-                '全唐诗全宋诗对偶变换集句检索与逐字评联系统',
+                '全唐詩全宋詩集句尋對與評聯雅集',
+                '全唐诗全宋诗集句寻对与评联雅集',
                 script
               )
             }}
@@ -452,13 +493,18 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="header-actions">
-        <div v-if="serverStats" class="status-pill" data-testid="server-status-pill">
+        <div
+          v-if="serverStats"
+          class="status-pill"
+          :title="statusTooltipText"
+          data-testid="server-status-pill"
+        >
           <span class="status-dot" aria-hidden="true"></span>
           <span>
             {{
               serverStats.warmed_up
-                ? uiText('四分桶就緒', '四分桶就绪', script)
-                : uiText('索引預熱中', '索引预热中', script)
+                ? uiText('唐宋詩庫就緒', '唐宋诗库就绪', script)
+                : uiText('詩庫載入中', '诗库载入中', script)
             }}
           </span>
         </div>
@@ -552,21 +598,21 @@ onBeforeUnmount(() => {
 
     <!-- Main 3-Column Responsive Grid -->
     <div class="workbench-grid">
-      <!-- LEFT COLUMN: Query Input, Live Profile, Cento Filters & 3 Local Rerank Sliders -->
+      <!-- LEFT COLUMN: Query Input, Verse Profile, Cento Filters & Preference Sliders -->
       <aside
         class="col-controls"
         :class="{ 'mobile-hidden': mobilePane !== 'controls' }"
-        :aria-label="uiText('檢索輸入與集句調控', '检索输入与集句调控', script)"
+        :aria-label="uiText('詩句輸入與集句偏好', '诗句输入与集句偏好', script)"
       >
         <!-- 1. Search Box & Presets -->
         <section class="panel-box">
           <h2 class="section-heading">
             <label for="cento-search-input">
-              {{ uiText('詩句檢索（五言 / 七言）', '诗句检索（五言 / 七言）', script) }}
+              {{ uiText('出句尋對（五言 / 七言）', '出句寻对（五言 / 七言）', script) }}
             </label>
             <span
               v-if="inputValidation.charCount > 0"
-              style="font-family: var(--font-mono); font-size: 0.75rem; color: var(--text-muted)"
+              style="font-size: 0.75rem; color: var(--text-muted); font-weight: 500"
             >
               {{ inputValidation.charCount }} {{ uiText('字', '字', script) }}
             </span>
@@ -579,7 +625,7 @@ onBeforeUnmount(() => {
                 type="text"
                 class="verse-input"
                 :value="queryInput"
-                :placeholder="uiText('輸入五/七言詩句，如：天馬來出月支窟', '输入五/七言诗句，如：天马来出月支窟', script)"
+                :placeholder="uiText('輸入五言或七言詩句…', '输入五言或七言诗句…', script)"
                 autocomplete="off"
                 data-testid="search-input"
                 @input="handleQueryInput(($event.target as HTMLInputElement).value)"
@@ -599,7 +645,7 @@ onBeforeUnmount(() => {
               class="primary-btn"
               data-testid="search-submit-btn"
             >
-              {{ uiText('檢索', '检索', script) }}
+              {{ uiText('尋對', '寻对', script) }}
             </button>
           </form>
 
@@ -613,7 +659,7 @@ onBeforeUnmount(() => {
             {{ inputValidation.error }}
           </div>
 
-          <div class="preset-group" :aria-label="uiText('典範查詢錨點', '典范查询锚点', script)">
+          <div class="preset-group" :aria-label="uiText('示例名句', '示例名句', script)">
             <button
               v-for="preset in SEARCH_PRESETS"
               :key="preset.queryTrad"
@@ -628,7 +674,7 @@ onBeforeUnmount(() => {
           </div>
         </section>
 
-        <!-- 2. Live Query Profile Bar (SSE event: profile) -->
+        <!-- 2. Live Verse Profile Bar -->
         <section
           v-if="profileData"
           class="panel-box"
@@ -639,8 +685,8 @@ onBeforeUnmount(() => {
               {{ roleBadgeText }}
             </span>
 
-            <span style="font-family: var(--font-mono); font-size: 0.74rem; color: var(--text-muted)">
-              {{ profileData.target_bucket }} · {{ profileData.rhythm_str }}
+            <span style="font-size: 0.76rem; color: var(--text-muted)">
+              {{ formatMeterAndRhythm(profileData.length, profileData.rhythm_str, script) }}
             </span>
 
             <button
@@ -650,21 +696,27 @@ onBeforeUnmount(() => {
               data-testid="flip-role-btn"
               @click="handleFlipRole"
             >
-              {{ uiText('⇄ 切換平/仄角色', '⇄ 切换平/仄角色', script) }}
+              {{ uiText('⇄ 改按平/仄尋對', '⇄ 改按平/仄寻对', script) }}
             </button>
           </div>
 
-          <div class="profile-mini-chars">
+          <div
+            class="profile-mini-chars"
+            :style="{ '--q-len': String(profileData.chars.length || 7) }"
+          >
             <div
               v-for="ch in profileData.chars"
               :key="`pchar-${ch.index}`"
               class="profile-mini-cell"
+              :title="`${script === 'trad' ? ch.char_trad : ch.char_simp}：${toneCharLabel(ch.tone, ch.tone_symbol)}聲 · ${script === 'trad' ? ch.upos_label_trad : ch.upos_label_simp}`"
             >
               <div class="profile-mini-hanzi">
                 {{ script === 'trad' ? ch.char_trad : ch.char_simp }}
               </div>
               <div class="profile-mini-meta">
-                {{ ch.tone_symbol }} {{ script === 'trad' ? ch.upos_label_trad : ch.upos_label_simp }}
+                {{ toneCharLabel(ch.tone, ch.tone_symbol) }}·{{
+                  compactPosLabel(script === 'trad' ? ch.upos_label_trad : ch.upos_label_simp)
+                }}
               </div>
             </div>
           </div>
@@ -674,7 +726,7 @@ onBeforeUnmount(() => {
             class="ambig-note"
             data-testid="ambiguous-simp-hint"
           >
-            <strong>{{ uiText('正體消歧：', '正体消歧：', script) }}</strong>
+            <strong>{{ uiText('字義辨析：', '字义辨析：', script) }}</strong>
             <span>{{ profileData.ambiguous_simp_notes.join('；') }}</span>
           </div>
         </section>
@@ -682,12 +734,12 @@ onBeforeUnmount(() => {
         <!-- 3. Core Cento Filters -->
         <section class="panel-box">
           <h2 class="section-heading">
-            <span>{{ uiText('集句過濾與範圍', '集句过滤与范围', script) }}</span>
+            <span>{{ uiText('集句範圍與篩選', '集句范围与筛选', script) }}</span>
           </h2>
 
           <div class="switch-row">
             <span id="lbl-cross-poem" class="switch-label">
-              {{ uiText('僅看異篇集句（隱藏同詩原配）', '仅看异篇集句（隐藏同诗原配）', script) }}
+              {{ uiText('僅看異篇集句（隱去原詩本聯）', '仅看异篇集句（隐去原诗本联）', script) }}
             </span>
             <button
               type="button"
@@ -704,7 +756,7 @@ onBeforeUnmount(() => {
 
           <div class="switch-row">
             <span id="lbl-fold-hz" class="switch-label">
-              {{ uiText('折疊全句合掌', '折叠全句合掌', script) }}
+              {{ uiText('折疊全句合掌病聯', '折叠全句合掌病联', script) }}
             </span>
             <button
               type="button"
@@ -732,34 +784,35 @@ onBeforeUnmount(() => {
                 :data-testid="`dynasty-filter-${dyn}`"
                 @click="dynastyFilter = dyn"
               >
-                {{ dyn === 'all' ? uiText('全部', '全部', script) : dyn }}
+                {{ dyn === 'all' ? uiText('唐宋全集', '唐宋全集', script) : `${dyn}${uiText('詩', '诗', script)}` }}
               </button>
             </div>
           </div>
 
-          <!-- Tier Filter -->
+          <!-- Tonal Tier Filter -->
           <div class="filter-subrow">
-            <span class="filter-label">{{ uiText('檔位', '档位', script) }}</span>
-            <div class="pill-choice-group" role="group" :aria-label="uiText('聲律檔位篩選', '声律档位筛选', script)">
+            <span class="filter-label">{{ uiText('格律', '格律', script) }}</span>
+            <div class="pill-choice-group" role="group" :aria-label="uiText('平仄格律篩選', '平仄格律筛选', script)">
               <button
                 v-for="tr in (['all', 'T0', 'T1', 'T2', 'T3'] as const)"
                 :key="tr"
                 type="button"
                 class="choice-pill"
                 :class="{ active: tierFilter === tr }"
+                :title="tr === 'all' ? uiText('不限平仄寬嚴', '不限平仄宽严', script) : formatTierTitle(tr, script)"
                 :data-testid="`tier-filter-${tr}`"
                 @click="tierFilter = tr"
               >
-                {{ tr === 'all' ? uiText('全部', '全部', script) : tr }}
+                {{ tr === 'all' ? uiText('不限', '不限', script) : formatTierLabel(tr, script) }}
               </button>
             </div>
           </div>
         </section>
 
-        <!-- 4. 3 Live Local Rerank Sliders (<5ms In-Memory, 0 Network Calls) -->
+        <!-- 4. 3 Poetic Preference Sliders -->
         <section class="panel-box" data-testid="sliders-panel">
           <h2 class="section-heading">
-            <span>{{ uiText('實時重排權重', '实时重排权重', script) }}</span>
+            <span>{{ uiText('對仗偏好調節', '对仗偏好调节', script) }}</span>
             <button
               type="button"
               class="secondary-btn"
@@ -767,16 +820,18 @@ onBeforeUnmount(() => {
               data-testid="reset-weights-btn"
               @click="resetSlidersToDefault"
             >
-              {{ uiText('重置校準默認', '重置校准默认', script) }}
+              {{ uiText('恢復默認', '恢复默认', script) }}
             </button>
           </h2>
 
           <div class="slider-item">
             <div class="slider-label-row">
               <label for="slider-alpha">
-                {{ uiText('義類嚴寬 α', '义类严宽 α', script) }}
+                {{ uiText('對仗工寬', '对仗工宽', script) }}
               </label>
-              <span class="slider-value" data-testid="val-alpha">{{ alpha.toFixed(2) }}</span>
+              <span class="slider-value" data-testid="val-alpha">
+                {{ describeAlphaSlider(alpha, script) }}
+              </span>
             </div>
             <input
               id="slider-alpha"
@@ -789,17 +844,19 @@ onBeforeUnmount(() => {
               data-testid="slider-alpha"
             />
             <div class="slider-hints">
-              <span>{{ uiText('0.00 寬對骨架', '0.00 宽对骨架', script) }}</span>
-              <span>{{ uiText('1.00 嚴密工對', '1.00 严密工对', script) }}</span>
+              <span>{{ uiText('重句法寬對', '重句法宽对', script) }}</span>
+              <span>{{ uiText('重名物工對', '重名物工对', script) }}</span>
             </div>
           </div>
 
           <div class="slider-item">
             <div class="slider-label-row">
               <label for="slider-wt">
-                {{ uiText('聲律約束 w_t', '声律约束 w_t', script) }}
+                {{ uiText('平仄寬嚴', '平仄宽严', script) }}
               </label>
-              <span class="slider-value" data-testid="val-wt">{{ wt.toFixed(2) }}</span>
+              <span class="slider-value" data-testid="val-wt">
+                {{ describeToneSlider(wt, script) }}
+              </span>
             </div>
             <input
               id="slider-wt"
@@ -812,17 +869,19 @@ onBeforeUnmount(() => {
               data-testid="slider-wt"
             />
             <div class="slider-hints">
-              <span>{{ uiText('0.00 古風不拘', '0.00 古风不拘', script) }}</span>
-              <span>{{ uiText('2.00 近體嚴律', '2.00 近体严律', script) }}</span>
+              <span>{{ uiText('古風不拘平仄', '古风不拘平仄', script) }}</span>
+              <span>{{ uiText('近體嚴守格律', '近体严守格律', script) }}</span>
             </div>
           </div>
 
           <div class="slider-item">
             <div class="slider-label-row">
               <label for="slider-wd">
-                {{ uiText('疵病懲罰 w_d', '疵病惩罚 w_d', script) }}
+                {{ uiText('避忌合掌重字', '避忌合掌重字', script) }}
               </label>
-              <span class="slider-value" data-testid="val-wd">{{ wd.toFixed(2) }}</span>
+              <span class="slider-value" data-testid="val-wd">
+                {{ describeDefectSlider(wd, script) }}
+              </span>
             </div>
             <input
               id="slider-wd"
@@ -835,8 +894,8 @@ onBeforeUnmount(() => {
               data-testid="slider-wd"
             />
             <div class="slider-hints">
-              <span>{{ uiText('0.00 寬容瑕疵', '0.00 宽容瑕疵', script) }}</span>
-              <span>{{ uiText('2.00 重罰疵病', '2.00 重罚疵病', script) }}</span>
+              <span>{{ uiText('寬容意近重字', '宽容意近重字', script) }}</span>
+              <span>{{ uiText('嚴避合掌重字', '严避合掌重字', script) }}</span>
             </div>
           </div>
         </section>
@@ -844,56 +903,65 @@ onBeforeUnmount(() => {
 
       <!-- CENTER COLUMN: Streaming Couplet Feed -->
       <main
+        ref="feedScrollRef"
         class="col-feed"
         :class="{ 'mobile-hidden': mobilePane !== 'feed' }"
         :aria-label="uiText('集句候選結果流', '集句候选结果流', script)"
       >
-        <!-- Stream Progress & Metrics Strip -->
+        <!-- Sticky Clean Literary Summary Bar (Zero Engineering Telemetry) -->
         <div v-if="streamStage !== 'idle'" class="feed-toolbar" data-testid="feed-status-bar">
-          <div class="stage-steps">
-            <span v-if="profileData" class="stage-chip">
-              {{ uiText('畫像', '画像', script) }} {{ profileData.latency_ms.toFixed(1) }}ms
-            </span>
-            <span v-if="recallData" class="stage-chip">
-              {{ uiText('召回', '召回', script) }} {{ recallData.count }} ({{ recallData.latency_ms.toFixed(1) }}ms)
-            </span>
-            <span v-if="rerankLatencyMs !== null" class="stage-chip">
-              {{ uiText('精排', '精排', script) }} {{ rerankLatencyMs.toFixed(0) }}ms
-            </span>
-            <span v-if="allRankedCandidates.length > 0" class="stage-chip" data-testid="local-rerank-ms">
-              {{ uiText('重排', '重排', script) }} {{ localRerankMs }}ms
-            </span>
+          <div style="display: flex; align-items: center; gap: 8px; min-width: 0; overflow: hidden">
+            <strong v-if="searching && rawCandidates.length === 0" style="color: var(--text-primary)">
+              {{
+                recallData
+                  ? uiText(`已初選 ${recallData.count} 句，正在品評工拙…`, `已初选 ${recallData.count} 句，正在品评工拙…`, script)
+                  : uiText('正在尋覓唐宋佳對…', '正在寻觅唐宋佳对…', script)
+              }}
+            </strong>
+            <template v-else-if="filteredPartition.main.length > 0">
+              <strong style="color: var(--text-primary)">
+                {{
+                  uiText(
+                    `覓得佳對 ${filteredPartition.main.length} 副`,
+                    `觅得佳对 ${filteredPartition.main.length} 副`,
+                    script
+                  )
+                }}
+              </strong>
+              <span
+                v-if="filteredPartition.hiddenSamePoemCount > 0"
+                style="color: var(--text-muted); font-size: 0.77rem"
+              >
+                · {{
+                  uiText(
+                    `已隱原詩本聯 ${filteredPartition.hiddenSamePoemCount} 副`,
+                    `已隐原诗本联 ${filteredPartition.hiddenSamePoemCount} 副`,
+                    script
+                  )
+                }}
+              </span>
+            </template>
             <span v-if="degradedMode" class="poetic-badge badge-suspect" data-testid="degraded-badge">
-              {{ uiText('規則降級模式', '规则降级模式', script) }}
+              {{ uiText('簡速評定', '简速评定', script) }}
             </span>
           </div>
 
-          <div style="font-size: 0.78rem; color: var(--text-secondary)">
-            <template v-if="filteredPartition.main.length > 0">
-              {{
-                uiText(
-                  `顯示 ${visibleCandidates.length} / ${filteredPartition.main.length} 條`,
-                  `显示 ${visibleCandidates.length} / ${filteredPartition.main.length} 条`,
-                  script
-                )
-              }}
-              <span v-if="filteredPartition.hiddenSamePoemCount > 0" style="color: var(--text-muted)">
-                （{{
-                  uiText(
-                    `已隱原配 ${filteredPartition.hiddenSamePoemCount}`,
-                    `已隐原配 ${filteredPartition.hiddenSamePoemCount}`,
-                    script
-                  )
-                }}）
-              </span>
-            </template>
+          <div
+            v-if="filteredPartition.main.length > 0"
+            style="font-size: 0.78rem; color: var(--text-secondary); flex-shrink: 0"
+          >
+            {{
+              visibleCandidates.length < filteredPartition.main.length
+                ? uiText(`展示前 ${visibleCandidates.length} 副`, `展示前 ${visibleCandidates.length} 副`, script)
+                : uiText(`已展示全部 ${visibleCandidates.length} 副`, `已展示全部 ${visibleCandidates.length} 副`, script)
+            }}
           </div>
         </div>
 
         <!-- Error Banner -->
         <div
           v-if="searchError"
-          class="validation-msg"
+          class="validation-msg feed-welcome-spacer"
           role="alert"
           data-testid="search-error-banner"
         >
@@ -903,18 +971,18 @@ onBeforeUnmount(() => {
         <!-- Idle Scholarly Welcome Guide -->
         <div
           v-if="streamStage === 'idle' && !searching"
-          class="panel-box"
+          class="panel-box feed-welcome-spacer"
           style="padding: 22px 20px"
           data-testid="welcome-guide"
         >
           <h2 style="margin: 0 0 8px; font-family: var(--font-serif); font-size: 1.2rem">
             {{ uiText('集古人之成句，合今日之新聯', '集古人之成句，合今日之新联', script) }}
           </h2>
-          <p style="margin: 0 0 14px; font-size: 0.88rem; color: var(--text-secondary); line-height: 1.65">
+          <p style="margin: 0 0 14px; font-size: 0.88rem; color: var(--text-secondary); line-height: 1.68">
             {{
               uiText(
-                '系統涵蓋全唐詩與全宋詩約二百七十萬五、七言單句，錨定傳承正體與平水韻一〇六部古音，以三通道對偶變換召回與緊湊交叉精排，按「體 · 病 · 檔」三維正交體系即時析字評聯。',
-                '系统涵盖全唐诗与全宋诗约二百七十万五、七言单句，锚定传承正体与平水韵一〇六部古音，以三通道对偶变换召回与紧凑交叉精排，按“体 · 病 · 档”三维正交体系即时析字评联。',
+                '收錄《全唐詩》《全宋詩》三十萬首、逾二百五十萬五七言詩句。依《平水韻》古音辨析平仄，循古漢語詞性與名物義類尋覓佳對，兼顧對仗工拙、聲律寬嚴與合掌重字之辨。輸入任一詩句，即可跨篇集句成聯。',
+                '收录《全唐诗》《全宋诗》三十万首、逾二百五十万五七言诗句。依《平水韵》古音辨析平仄，循古汉语词性与名物义类寻觅佳对，兼顾对仗工拙、声律宽严与合掌重字之辨。输入任一诗句，即可跨篇集句成联。',
                 script
               )
             }}
@@ -936,7 +1004,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- Zero-CLS Skeleton Placeholders during <30ms Recall / Rerank -->
+        <!-- Zero-CLS Skeleton Placeholders -->
         <div
           v-else-if="searching && rawCandidates.length === 0"
           class="candidate-list"
@@ -950,7 +1018,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- Candidate Cards Feed (Top-30 initial -> Expand All 100) -->
+        <!-- Candidate Cards Feed -->
         <div v-else class="candidate-list" data-testid="candidate-list">
           <CandidateCard
             v-for="(cand, idx) in visibleCandidates"
@@ -978,8 +1046,8 @@ onBeforeUnmount(() => {
           >
             {{
               uiText(
-                '當前篩選條件下無匹配候選句，可嘗試放寬朝代/檔位篩選或展開折疊項。',
-                '当前筛选条件下无匹配候选句，可尝试放宽朝代/档位筛选或展开折叠项。',
+                '當前篩選條件下暫無匹配詩句，可放寬朝代、格律篩選或展開折疊項。',
+                '当前筛选条件下暂无匹配诗句，可放宽朝代、格律筛选或展开折叠项。',
                 script
               )
             }}
@@ -996,8 +1064,8 @@ onBeforeUnmount(() => {
           >
             {{
               uiText(
-                `展開全部 ${filteredPartition.main.length} 條`,
-                `展开全部 ${filteredPartition.main.length} 条`,
+                `展開全部 ${filteredPartition.main.length} 副佳對`,
+                `展开全部 ${filteredPartition.main.length} 副佳对`,
                 script
               )
             }}
@@ -1014,8 +1082,8 @@ onBeforeUnmount(() => {
           >
             {{
               uiText(
-                `已折疊沉底 ${filteredPartition.foldedHezhang.length} 條「全句合掌」病聯 — 點擊展開檢視`,
-                `已折叠沉底 ${filteredPartition.foldedHezhang.length} 条“全句合掌”病联 — 点击展开检视`,
+                `已折疊沉底 ${filteredPartition.foldedHezhang.length} 副「全句合掌」病聯 — 點擊展開查看`,
+                `已折叠沉底 ${filteredPartition.foldedHezhang.length} 副“全句合掌”病联 — 点击展开查看`,
                 script
               )
             }}
@@ -1023,11 +1091,12 @@ onBeforeUnmount(() => {
         </div>
       </main>
 
-      <!-- RIGHT COLUMN: 3 Tabs (逐字詳解 | 自由評聯器 | 集句籃) -->
+      <!-- RIGHT COLUMN: 3 Tabs (逐字詳解 | 自由評聯 | 集句籃) -->
       <section
+        ref="workbenchScrollRef"
         class="col-workbench"
         :class="{ 'mobile-hidden': mobilePane !== 'workbench' }"
-        :aria-label="uiText('評聯解析與集句籃工作台', '评联解析与集句篮工作台', script)"
+        :aria-label="uiText('評聯解析與集句籃', '评联解析与集句篮', script)"
       >
         <div class="tab-bar" role="tablist">
           <button
@@ -1053,7 +1122,7 @@ onBeforeUnmount(() => {
             data-testid="tab-explain"
             @click="rightTab = 'explain'"
           >
-            {{ uiText('自由評聯器', '自由评联器', script) }}
+            {{ uiText('自由評聯', '自由评联', script) }}
           </button>
 
           <button
@@ -1126,14 +1195,14 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Mobile Responsive Bottom Switcher -->
-    <nav class="mobile-nav" :aria-label="uiText('行動端欄位切換', '移动端栏位切换', script)">
+    <nav class="mobile-nav" :aria-label="uiText('欄位切換', '栏位切换', script)">
       <button
         type="button"
         class="mobile-nav-btn"
         :class="{ active: mobilePane === 'controls' }"
         @click="mobilePane = 'controls'"
       >
-        {{ uiText('檢索調控', '检索调控', script) }}
+        {{ uiText('尋對偏好', '寻对偏好', script) }}
       </button>
       <button
         type="button"
@@ -1149,7 +1218,7 @@ onBeforeUnmount(() => {
         :class="{ active: mobilePane === 'workbench' }"
         @click="mobilePane = 'workbench'"
       >
-        {{ uiText('詳解與評聯', '详解与评联', script) }}
+        {{ uiText('詳解評聯', '详解评联', script) }}
       </button>
     </nav>
   </div>

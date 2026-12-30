@@ -76,7 +76,7 @@ test.describe('Cento M8 Classical Poetics WebUI — CI Gate ⑥ E2E Suite', () =
     expect(matchedAnchorIndex).toBeGreaterThanOrEqual(0)
 
     const anchorCard = cards.nth(matchedAnchorIndex)
-    await expect(anchorCard.getByTestId('badge-tier')).toHaveText('T3')
+    await expect(anchorCard.getByTestId('badge-tier')).toHaveText('唯尾')
     await expect(anchorCard.getByTestId('badge-defect')).toHaveCount(0)
     await expect(anchorCard.getByTestId('grid-row-chars')).toBeVisible()
     await expect(anchorCard.getByTestId('grid-row-sem')).toBeVisible()
@@ -117,9 +117,9 @@ test.describe('Cento M8 Classical Poetics WebUI — CI Gate ⑥ E2E Suite', () =
     })
 
     expect(elapsedMs).toBeLessThan(50)
-    await expect(page.getByTestId('val-alpha')).toHaveText('0.85')
-    await expect(page.getByTestId('val-wt')).toHaveText('1.80')
-    await expect(page.getByTestId('val-wd')).toHaveText('1.60')
+    await expect(page.getByTestId('val-alpha')).toContainText('85%')
+    await expect(page.getByTestId('val-wt')).toHaveText('嚴守格律')
+    await expect(page.getByTestId('val-wd')).toHaveText('嚴避重意')
 
     // Reset sliders back to calibrated defaults (still 0 network calls)
     await page.getByTestId('reset-weights-btn').click()
@@ -253,12 +253,12 @@ test.describe('Cento M8 Classical Poetics WebUI — CI Gate ⑥ E2E Suite', () =
     // Switch Traditional -> Simplified view
     await page.getByTestId('script-btn-simp').click()
     await expect(page.locator('html')).toHaveAttribute('lang', 'zh-Hans')
-    await expect(page.getByTestId('tab-explain')).toContainText('自由评联器')
+    await expect(page.getByTestId('tab-explain')).toContainText('自由评联')
 
     // Switch back to Canonical Traditional
     await page.getByTestId('script-btn-trad').click()
     await expect(page.locator('html')).toHaveAttribute('lang', 'zh-Hant')
-    await expect(page.getByTestId('tab-explain')).toContainText('自由評聯器')
+    await expect(page.getByTestId('tab-explain')).toContainText('自由評聯')
 
     // Toggle Light Rice-Paper (#fbf8f1) <-> Dark Ink-Stone (#141619)
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'light')

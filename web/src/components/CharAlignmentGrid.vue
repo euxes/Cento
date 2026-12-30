@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { CharGridCell, ScriptMode } from '../types'
-import { uiText } from '../utils/poetics'
+import { formatGridCornerSeal, toneCharLabel, uiText } from '../utils/poetics'
 
 const props = defineProps<{
   cells: CharGridCell[]
@@ -10,12 +10,6 @@ const props = defineProps<{
 }>()
 
 const verseLen = computed(() => Math.max(props.cells.length, 5))
-
-function shortTagSymbol(tag: string): string {
-  if (!tag) return ''
-  if (tag === '虚字' || tag === '虛字') return uiText('虛', '虚', props.script)
-  return tag
-}
 </script>
 
 <template>
@@ -36,11 +30,12 @@ function shortTagSymbol(tag: string): string {
         class="hanzi-pair-cell"
       >
         <span
-          v-if="cell.relation_tag"
+          v-if="cell.relation_tag && formatGridCornerSeal(cell.relation_tag, script)"
           class="cell-rel-corner"
           :class="{ 'is-syn': cell.relation_tag === '=' }"
+          :title="formatGridCornerSeal(cell.relation_tag, script)?.title"
         >
-          {{ shortTagSymbol(cell.relation_tag) }}
+          {{ formatGridCornerSeal(cell.relation_tag, script)?.text }}
         </span>
         <span
           class="hanzi-up"
@@ -58,7 +53,7 @@ function shortTagSymbol(tag: string): string {
       </div>
     </div>
 
-    <!-- Row 2: UPOS · Classical Semantic Category -->
+    <!-- Row 2: Classical POS · Semantic Category -->
     <div class="grid-row" data-testid="grid-row-sem">
       <div class="grid-row-label">
         <span>{{ uiText('詞性', '词性', script) }}</span>
@@ -75,7 +70,7 @@ function shortTagSymbol(tag: string): string {
       </div>
     </div>
 
-    <!-- Row 3: Classical Pingshui Tones (○ Ping / ● Ze / ◎ Dual) -->
+    <!-- Row 3: Classical Pingshui Tones (Readable Chinese 平/仄/通) -->
     <div class="grid-row" data-testid="grid-row-tones">
       <div class="grid-row-label">
         <span>{{ uiText('平仄', '平仄', script) }}</span>
@@ -85,9 +80,17 @@ function shortTagSymbol(tag: string): string {
         :key="`tone-${cell.pos}`"
         class="tone-cell"
         :class="{ 'tone-matched': cell.tone_match }"
+        :title="
+          cell.tone_match
+            ? uiText('上下平仄相對', '上下平仄相对', script)
+            : uiText('此位平仄不論或同聲', '此位平仄不论或同声', script)
+        "
       >
-        <span>{{ cell.up_tone_symbol }}{{ cell.down_tone_symbol }}</span>
-        <span aria-hidden="true">{{ cell.tone_match ? '✓' : '·' }}</span>
+        <span>
+          {{ toneCharLabel(cell.up_tone, cell.up_tone_symbol) }}·{{
+            toneCharLabel(cell.down_tone, cell.down_tone_symbol)
+          }}
+        </span>
       </div>
     </div>
   </div>
