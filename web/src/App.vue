@@ -7,6 +7,9 @@ import InspectorPanel from './components/InspectorPanel.vue'
 import type {
   BasketItem,
   DynastyFilter,
+  FeedbackReason,
+  FeedbackSummary,
+  FeedbackVerdict,
   HealthzResponse,
   MobilePane,
   ProfileEvent,
@@ -17,9 +20,10 @@ import type {
   ScriptMode,
   ThemeMode,
   TierId,
+  TopoSummary,
   WeightsConfig,
 } from './types'
-import { fetchStats, fetchWeights, streamSearch } from './utils/api'
+import { fetchStats, fetchWeights, resetQueryFeedback, streamSearch, submitFeedback } from './utils/api'
 import {
   buildBasketId,
   createBasketItemFromCandidate,
@@ -33,10 +37,13 @@ import {
   describeDefectSlider,
   describeToneSlider,
   formatMeterAndRhythm,
+  formatPoeticTag,
+  formatScorePoints,
   formatTierLabel,
   formatTierTitle,
   isFullHezhang,
   matchesDynastyFilter,
+  normalizeDynastyLabel,
   rerankCandidatesInMemory,
   SEARCH_PRESETS,
   toneCharLabel,
@@ -110,6 +117,12 @@ const searchError = ref<string | null>(null)
 const profileData = shallowRef<ProfileEvent | null>(null)
 const recallData = shallowRef<RecallEvent | null>(null)
 const rawCandidates = shallowRef<ScoredCandidate[]>([])
+const originCouplets = shallowRef<ScoredCandidate[]>([])
+const topoSummary = shallowRef<TopoSummary | null>(null)
+const feedbackSummary = shallowRef<FeedbackSummary | null>(null)
+const strictTopoOnly = ref(false)
+const feedbackPending = ref(false)
+const showDismissedList = ref(false)
 const degradedMode = ref(false)
 
 // Core Cento Filters (both ON by default)
@@ -175,6 +188,7 @@ const inputValidation = computed(() => validateVerseInput(queryInput.value, scri
 let debounceTimer: ReturnType<typeof setTimeout> | null = null
 let activeSearchAbort: AbortController | null = null
 let lastExecutedKey = ''
+let queryEpoch = 0
 
 function cancelPendingSearch(): void {
   if (debounceTimer !== null) {
@@ -196,16 +210,29 @@ function resetFeedScroll(): void {
   }
 }
 
-async function executeSearch(cleanedQuery: string, flip: boolean): Promise<void> {
+async function executeSearch(
+  cleanedQuery: string,
+  flip: boolean,
+  options: { preserveScroll?: boolean; strictTopo?: boolean } = {}
+): Promise<void> {
   cancelPendingSearch()
-  resetFeedScroll()
-  lastExecutedKey = `${cleanedQuery}__${flip ? '1' : '0'}`
+  if (!options.preserveScroll) {
+    resetFeedScroll()
+  }
+  const useStrictTopo = options.strictTopo ?? strictTopoOnly.value
+  lastExecutedKey = `${cleanedQuery}__${flip ? '1' : '0'}__${useStrictTopo ? '1' : '0'}`
   searchError.value = null
   searching.value = true
   streamStage.value = 'profile'
   showAll100.value = false
-  rawCandidates.value = []
-  recallData.value = null
+  if (!options.preserveScroll) {
+    queryEpoch += 1
+    rawCandidates.value = []
+    originCouplets.value = []
+    topoSummary.value = null
+    feedbackSummary.value = null
+    recallData.value = null
+  }
 
   const controller = new AbortController()
   activeSearchAbort = controller
@@ -232,10 +259,17 @@ async function executeSearch(cleanedQuery: string, flip: boolean): Promise<void>
             wb.value = ev.weights.w_b
           }
           rawCandidates.value = ev.candidates || []
+          originCouplets.value = ev.origin_couplets || []
+          topoSummary.value = ev.topo_summary || null
+          feedbackSummary.value = ev.feedback_summary || null
+          if (ev.topo_summary) {
+            strictTopoOnly.value = Boolean(ev.topo_summary.strict_topo_active)
+          }
           streamStage.value = 'rerank'
         },
       },
-      controller.signal
+      controller.signal,
+      useStrictTopo
     )
   } catch (err) {
     if (controller.signal.aborted) return
@@ -252,27 +286,41 @@ async function executeSearch(cleanedQuery: string, flip: boolean): Promise<void>
 
 function handleQueryInput(raw: string): void {
   queryInput.value = raw
-  flipRole.value = false
   searchError.value = null
 
   if (debounceTimer !== null) {
     clearTimeout(debounceTimer)
     debounceTimer = null
   }
+
+  const check = validateVerseInput(raw, script.value)
+  const currentKey = check.valid
+    ? `${check.cleaned}__${flipRole.value ? '1' : '0'}__${strictTopoOnly.value ? '1' : '0'}`
+    : ''
+  if (check.valid && currentKey === lastExecutedKey && streamStage.value === 'rerank' && !searching.value) {
+    return
+  }
+
+  queryEpoch += 1
+  lastExecutedKey = ''
+  flipRole.value = false
+  strictTopoOnly.value = false
+  showDismissedList.value = false
+  feedbackSummary.value = null
+
   if (activeSearchAbort) {
     activeSearchAbort.abort()
     activeSearchAbort = null
     searching.value = false
   }
 
-  const check = validateVerseInput(raw, script.value)
   if (!check.valid) {
     return
   }
 
   debounceTimer = setTimeout(() => {
     debounceTimer = null
-    const key = `${check.cleaned}__0`
+    const key = `${check.cleaned}__0__0`
     if (key !== lastExecutedKey || streamStage.value === 'idle' || streamStage.value === 'error') {
       void executeSearch(check.cleaned, false)
     }
@@ -295,9 +343,113 @@ function submitSearchImmediate(): void {
 }
 
 function applySearchPreset(verse: string): void {
+  queryEpoch += 1
   queryInput.value = verse
   flipRole.value = false
-  void executeSearch(verse, false)
+  strictTopoOnly.value = false
+  showDismissedList.value = false
+  feedbackSummary.value = null
+  void executeSearch(verse, false, { strictTopo: false })
+}
+
+async function handleToggleStrictTopo(): Promise<void> {
+  const q = profileData.value?.norm_text || inputValidation.value.cleaned
+  if (!q) return
+  const next = !strictTopoOnly.value
+  strictTopoOnly.value = next
+  await executeSearch(q, flipRole.value, { preserveScroll: true, strictTopo: next })
+}
+
+async function handleCardFeedback(
+  cand: RankedCandidate,
+  verdict: FeedbackVerdict,
+  reason?: FeedbackReason
+): Promise<void> {
+  const q = profileData.value?.norm_text || inputValidation.value.cleaned
+  if (!q || feedbackPending.value) return
+  const reqEpoch = queryEpoch
+  const reqRole = flipRole.value
+  feedbackPending.value = true
+  try {
+    const res = await submitFeedback({
+      query: q,
+      flip_role: reqRole,
+      candidate_line_id: cand.line_id,
+      candidate_trad: cand.text_trad,
+      verdict,
+      reason,
+    })
+    if (reqEpoch !== queryEpoch || flipRole.value !== reqRole) return
+    feedbackSummary.value = res.feedback_summary
+    if (verdict === 'down' && reason === 'topo_mismatch') {
+      strictTopoOnly.value = true
+    }
+    await executeSearch(q, reqRole, {
+      preserveScroll: true,
+      strictTopo: strictTopoOnly.value,
+    })
+  } catch (err) {
+    if (reqEpoch === queryEpoch) {
+      searchError.value =
+        err instanceof Error ? err.message : uiText('評聯反饋提交失敗', '评联反馈提交失败', script.value)
+    }
+  } finally {
+    feedbackPending.value = false
+  }
+}
+
+async function handleUndoDismissedItem(lineId: number, textTrad: string): Promise<void> {
+  const q = profileData.value?.norm_text || inputValidation.value.cleaned
+  if (!q || feedbackPending.value) return
+  const reqEpoch = queryEpoch
+  const reqRole = flipRole.value
+  feedbackPending.value = true
+  try {
+    const res = await submitFeedback({
+      query: q,
+      flip_role: reqRole,
+      candidate_line_id: lineId,
+      candidate_trad: textTrad,
+      verdict: 'clear',
+    })
+    if (reqEpoch !== queryEpoch || flipRole.value !== reqRole) return
+    feedbackSummary.value = res.feedback_summary
+    strictTopoOnly.value = Boolean(res.feedback_summary?.strict_topo)
+    await executeSearch(q, reqRole, {
+      preserveScroll: true,
+      strictTopo: strictTopoOnly.value,
+    })
+  } catch (err) {
+    if (reqEpoch === queryEpoch) {
+      searchError.value =
+        err instanceof Error ? err.message : uiText('撤銷反饋失敗', '撤销反馈失败', script.value)
+    }
+  } finally {
+    feedbackPending.value = false
+  }
+}
+
+async function handleResetAllFeedback(): Promise<void> {
+  const q = profileData.value?.norm_text || inputValidation.value.cleaned
+  if (!q || feedbackPending.value) return
+  const reqEpoch = queryEpoch
+  const reqRole = flipRole.value
+  feedbackPending.value = true
+  try {
+    const res = await resetQueryFeedback(q, reqRole)
+    if (reqEpoch !== queryEpoch || flipRole.value !== reqRole) return
+    feedbackSummary.value = res.feedback_summary
+    strictTopoOnly.value = false
+    showDismissedList.value = false
+    await executeSearch(q, reqRole, { preserveScroll: true, strictTopo: false })
+  } catch (err) {
+    if (reqEpoch === queryEpoch) {
+      searchError.value =
+        err instanceof Error ? err.message : uiText('重置偏好失敗', '重置偏好失败', script.value)
+    }
+  } finally {
+    feedbackPending.value = false
+  }
 }
 
 function handleFlipRole(): void {
@@ -367,10 +519,18 @@ watch(
   }
 )
 
+const allRankedOriginCouplets = computed<RankedCandidate[]>(() => {
+  const list = originCouplets.value
+  if (list.length === 0) return []
+  return rerankCandidatesInMemory(list, alpha.value, wt.value, wd.value, wb.value)
+})
+
 const selectedCandidate = computed<RankedCandidate | null>(() => {
   if (selectedLineId.value === null) return null
   return (
-    allRankedCandidates.value.find((c) => c.line_id === selectedLineId.value) || null
+    allRankedCandidates.value.find((c) => c.line_id === selectedLineId.value) ||
+    allRankedOriginCouplets.value.find((c) => c.line_id === selectedLineId.value) ||
+    null
   )
 })
 
@@ -968,6 +1128,145 @@ onBeforeUnmount(() => {
           {{ searchError }}
         </div>
 
+        <!-- Canonical Origin Poem Couplet Reference Card (Always visible even when Cross-Poem filter is ON!) -->
+        <div
+          v-if="streamStage === 'rerank' && allRankedOriginCouplets.length > 0"
+          class="origin-reference-card"
+          data-testid="origin-couplet-card"
+        >
+          <div class="origin-ref-header">
+            <span>
+              <strong>{{ uiText('原詩本聯參照', '原诗本联参照', script) }}</strong>
+              · [{{ normalizeDynastyLabel(allRankedOriginCouplets[0].dynasty, script) }}]
+              {{
+                script === 'trad'
+                  ? allRankedOriginCouplets[0].author
+                  : allRankedOriginCouplets[0].author_simp || allRankedOriginCouplets[0].author
+              }}《{{
+                script === 'trad'
+                  ? allRankedOriginCouplets[0].title
+                  : allRankedOriginCouplets[0].title_simp || allRankedOriginCouplets[0].title
+              }}》
+            </span>
+            <div style="display: flex; align-items: center; gap: 5px">
+              <span
+                v-for="st in allRankedOriginCouplets[0].styles"
+                :key="`ost-${st}`"
+                class="poetic-badge badge-style"
+              >
+                {{ formatPoeticTag(st, script) }}
+              </span>
+              <span class="poetic-badge badge-tier">
+                {{ formatTierLabel(allRankedOriginCouplets[0].tier, script) }}
+              </span>
+              <span style="font-weight: 700">
+                {{ formatScorePoints(allRankedOriginCouplets[0].live_score) }} {{ uiText('分', '分', script) }}
+              </span>
+            </div>
+          </div>
+          <div class="origin-ref-couplet">
+            <span>
+              {{
+                script === 'trad'
+                  ? allRankedOriginCouplets[0].up_text_trad
+                  : allRankedOriginCouplets[0].up_text_simp
+              }}，{{
+                script === 'trad'
+                  ? allRankedOriginCouplets[0].down_text_trad
+                  : allRankedOriginCouplets[0].down_text_simp
+              }}。
+            </span>
+            <button
+              type="button"
+              class="secondary-btn"
+              style="padding: 3px 10px; font-size: 0.76rem"
+              data-testid="inspect-origin-couplet-btn"
+              @click="selectCandidateCard(allRankedOriginCouplets[0])"
+            >
+              {{ uiText('賞析原聯', '赏析原联', script) }}
+            </button>
+          </div>
+        </div>
+
+        <!-- Repetition Topology Conservation Notice & Strict Toggle -->
+        <div
+          v-if="streamStage === 'rerank' && topoSummary && topoSummary.has_query_topo"
+          class="poetic-notice-strip"
+          data-testid="topo-summary-banner"
+        >
+          <span>{{ script === 'trad' ? topoSummary.note_trad : topoSummary.note_simp }}</span>
+          <button
+            type="button"
+            class="secondary-btn"
+            style="padding: 3px 9px; font-size: 0.75rem; flex-shrink: 0"
+            data-testid="toggle-strict-topo-btn"
+            @click="handleToggleStrictTopo"
+          >
+            {{
+              strictTopoOnly
+                ? uiText('顯示全部候選', '显示全部候选', script)
+                : uiText('僅看同格複字句', '仅看同格复字句', script)
+            }}
+          </button>
+        </div>
+
+        <!-- Active Interactive Poetic Feedback Banner -->
+        <div
+          v-if="streamStage === 'rerank' && feedbackSummary && feedbackSummary.active"
+          class="poetic-notice-strip"
+          data-testid="feedback-active-bar"
+        >
+          <div style="display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 0">
+            <span>
+              {{
+                uiText(
+                  `已循你的評聯偏好重尋詩庫（佳對標尺 ${feedbackSummary.positive_count} · 避忌失對 ${feedbackSummary.negative_count}）`,
+                  `已循你的评联偏好重寻诗库（佳对标尺 ${feedbackSummary.positive_count} · 避忌失对 ${feedbackSummary.negative_count}）`,
+                  script
+                )
+              }}
+            </span>
+            <div
+              v-if="showDismissedList && feedbackSummary.dismissed_items.length > 0"
+              style="display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px"
+            >
+              <button
+                v-for="dm in feedbackSummary.dismissed_items"
+                :key="`dm-${dm.line_id}`"
+                type="button"
+                class="fb-btn"
+                :title="uiText('點擊撤銷此條失對標記', '点击撤销此条失对标记', script)"
+                @click="handleUndoDismissedItem(dm.line_id, dm.text_trad)"
+              >
+                ✕ {{ script === 'trad' ? dm.text_trad : dm.text_simp || dm.text_trad }}（{{ script === 'trad' ? dm.reason_label_trad : dm.reason_label_simp }}）
+              </button>
+            </div>
+          </div>
+          <div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0">
+            <button
+              v-if="feedbackSummary.dismissed_items.length > 0"
+              type="button"
+              class="fb-btn"
+              @click="showDismissedList = !showDismissedList"
+            >
+              {{
+                showDismissedList
+                  ? uiText('收起已隱', '收起已隐', script)
+                  : uiText(`查看已隱 (${feedbackSummary.dismissed_items.length})`, `查看已隐 (${feedbackSummary.dismissed_items.length})`, script)
+              }}
+            </button>
+            <button
+              type="button"
+              class="secondary-btn"
+              style="padding: 3px 9px; font-size: 0.75rem"
+              data-testid="reset-feedback-btn"
+              @click="handleResetAllFeedback"
+            >
+              {{ uiText('重置偏好', '重置偏好', script) }}
+            </button>
+          </div>
+        </div>
+
         <!-- Idle Scholarly Welcome Guide -->
         <div
           v-if="streamStage === 'idle' && !searching"
@@ -1026,6 +1325,8 @@ onBeforeUnmount(() => {
             v-memo="[
               cand.line_id,
               cand.live_score,
+              cand.feedback_verdict,
+              feedbackPending,
               script,
               selectedLineId === cand.line_id,
               isCandidateInBasket(cand),
@@ -1035,8 +1336,10 @@ onBeforeUnmount(() => {
             :script="script"
             :selected="selectedLineId === cand.line_id"
             :in-basket="isCandidateInBasket(cand)"
+            :feedback-pending="feedbackPending"
             @select="selectCandidateCard"
             @toggle-basket="(c) => toggleCandidateBasket(c, c.live_score, 'search')"
+            @feedback="handleCardFeedback"
           />
 
           <div
