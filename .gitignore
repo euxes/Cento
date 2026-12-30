@@ -1,0 +1,33 @@
+# Python & Virtual Environment
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# External & Processed Data / Models (GPL-3.0 isolation rule §9)
+data/
+
+# Frontend & Node
+node_modules/
+web/node_modules/
+web/dist/
+
+# Playwright & E2E artifacts
+playwright-report/
+test-results/
+blob-report/
+playwright/.cache/
+
+# OS & Editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
