@@ -87,18 +87,19 @@ BUCKET_RECORD_DTYPE = np.dtype(
 assert BUCKET_RECORD_DTYPE.itemsize == 32, f"Expected 32B record, got {BUCKET_RECORD_DTYPE.itemsize}B"
 
 # Soft UPOS compatibility matrix M_upos[q_upos, c_upos] (12 x 12, float32) (§2.2)
+# Separates dynamic action verbs (2: VERB, e.g. `對酒/持杯`) from attributive adjectives (3: ADJ, e.g. `白雲/眾船`)
 UPOS_COMPAT_MATRIX = np.array(
     [
         # NOUN  PROPN VERB  ADJ   ADV   NUM   PRON  AUX   ADP   CONJ  PART  OTHER
-        [1.00, 0.88, 0.12, 0.22, 0.04, 0.28, 0.28, 0.00, 0.04, 0.00, 0.00, 0.18],  # 0 NOUN
+        [1.00, 0.88, 0.12, 0.24, 0.04, 0.28, 0.28, 0.00, 0.04, 0.00, 0.00, 0.18],  # 0 NOUN
         [0.88, 1.00, 0.08, 0.18, 0.04, 0.24, 0.24, 0.00, 0.04, 0.00, 0.00, 0.18],  # 1 PROPN
-        [0.12, 0.08, 1.00, 0.72, 0.22, 0.04, 0.04, 0.32, 0.22, 0.04, 0.04, 0.12],  # 2 VERB
-        [0.22, 0.18, 0.72, 1.00, 0.32, 0.22, 0.08, 0.18, 0.08, 0.04, 0.04, 0.12],  # 3 ADJ
+        [0.12, 0.08, 1.00, 0.48, 0.22, 0.04, 0.04, 0.32, 0.38, 0.04, 0.04, 0.12],  # 2 VERB
+        [0.24, 0.18, 0.48, 1.00, 0.32, 0.26, 0.08, 0.18, 0.08, 0.04, 0.04, 0.12],  # 3 ADJ
         [0.04, 0.04, 0.22, 0.32, 1.00, 0.12, 0.18, 0.38, 0.32, 0.32, 0.22, 0.12],  # 4 ADV
-        [0.28, 0.24, 0.04, 0.22, 0.12, 1.00, 0.18, 0.00, 0.00, 0.00, 0.00, 0.12],  # 5 NUM
+        [0.28, 0.24, 0.04, 0.26, 0.12, 1.00, 0.18, 0.00, 0.00, 0.00, 0.00, 0.12],  # 5 NUM
         [0.28, 0.24, 0.04, 0.08, 0.18, 0.18, 1.00, 0.24, 0.18, 0.14, 0.18, 0.12],  # 6 PRON
         [0.00, 0.00, 0.32, 0.18, 0.38, 0.00, 0.24, 1.00, 0.34, 0.28, 0.34, 0.12],  # 7 AUX
-        [0.04, 0.04, 0.22, 0.08, 0.32, 0.00, 0.18, 0.34, 1.00, 0.44, 0.28, 0.12],  # 8 ADP
+        [0.04, 0.04, 0.38, 0.08, 0.32, 0.00, 0.18, 0.34, 1.00, 0.44, 0.28, 0.12],  # 8 ADP
         [0.00, 0.00, 0.04, 0.04, 0.32, 0.00, 0.14, 0.28, 0.44, 1.00, 0.34, 0.12],  # 9 CONJ
         [0.00, 0.00, 0.04, 0.04, 0.22, 0.00, 0.18, 0.34, 0.28, 0.34, 1.00, 0.18],  # 10 PART
         [0.18, 0.18, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12, 0.18, 0.55],  # 11 OTHER
@@ -399,10 +400,13 @@ def _build_single_pos_lut(
 # Shared scratch pool across all 4 BucketScanners (only 1 bucket is scanned per query call;
 # max bucket ~800k / 4 workers = ~200k rows -> total shared scratch < 18 MB instead of 4x!)
 _SHARED_SCAN_LOCK = threading.Lock()
-_SHARED_SCRATCH: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+_SHARED_SCRATCH: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
 
 
-def _ensure_shared_scratch(num_workers: int, max_chunk_rows: int) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+def _ensure_shared_scratch(
+    num_workers: int,
+    max_chunk_rows: int,
+) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
     while len(_SHARED_SCRATCH) < num_workers:
         _SHARED_SCRATCH.append(
             (
@@ -411,6 +415,7 @@ def _ensure_shared_scratch(num_workers: int, max_chunk_rows: int) -> list[tuple[
                 np.empty(max_chunk_rows, dtype=np.uint16),
                 np.empty(max_chunk_rows, dtype=np.uint16),
                 np.empty(max_chunk_rows, dtype=np.uint8),
+                np.empty(max_chunk_rows, dtype=np.int32),
             )
         )
     for idx in range(num_workers):
@@ -421,6 +426,7 @@ def _ensure_shared_scratch(num_workers: int, max_chunk_rows: int) -> list[tuple[
                 np.empty(max_chunk_rows, dtype=np.uint16),
                 np.empty(max_chunk_rows, dtype=np.uint16),
                 np.empty(max_chunk_rows, dtype=np.uint8),
+                np.empty(max_chunk_rows, dtype=np.int32),
             )
     return _SHARED_SCRATCH
 
@@ -443,6 +449,60 @@ _SPEC_DELTA_I16 = np.round(
 ).astype(np.int16)
 _SPEC_BIAS_I32 = np.int32(round(0.50 * 2048.0))
 del _U16_ALL, _BC16_ALL
+
+
+def _build_topo_affinity_luts() -> dict[int, np.ndarray]:
+    """Precompute `256 x 256` int16 fixed-point (`scale=2048`) intra-line topology affinity LUTs.
+
+    - Exact topology match (`q_topo == c_topo != 0`): `+4.20`
+    - Partial subset/superset repetition pairs (`E_q ∩ E_c != ∅`, e.g. 1 of 2 loops in `中巴之東巴東山`): `+1.40 .. +2.40`
+    - Different non-zero repetition slots when query also repeats: `+0.25`
+    - Asymmetric unrequested repetition (`q_topo == 0` and `c_topo != 0`, e.g. `兩個` vs `雙雙`): `-0.85`
+    """
+    from cento.profile.profiler import _TOPO_TABLE_5, _TOPO_TABLE_7
+
+    out: dict[int, np.ndarray] = {}
+    for L, tbl in ((5, _TOPO_TABLE_5), (7, _TOPO_TABLE_7)):
+        id_to_edges: dict[int, frozenset[tuple[int, int]]] = {}
+        id_has_adj_aa: dict[int, bool] = {}
+        for pat, tid in tbl.items():
+            edges = frozenset(
+                (i, j) for i in range(L) for j in range(i + 1, L) if pat[i] == pat[j]
+            )
+            id_to_edges[tid] = edges
+            id_has_adj_aa[tid] = any((j - i) == 1 for i, j in edges)
+
+        mat = np.zeros((256, 256), dtype=np.int16)
+        # Row 0: query has NO intra-line repetition -> penalize unrequested candidate reduplication (`AA`)
+        for c_id in range(1, 256):
+            pen = -0.85 if id_has_adj_aa.get(c_id, True) else -0.35
+            mat[0, c_id] = np.int16(round(pen * 2048.0))
+
+        for q_id in range(1, 256):
+            eq = id_to_edges.get(q_id)
+            for c_id in range(1, 256):
+                if q_id == c_id:
+                    mat[q_id, c_id] = np.int16(round(4.20 * 2048.0))
+                elif eq:
+                    ec = id_to_edges.get(c_id)
+                    if ec:
+                        inter = len(eq & ec)
+                        if inter > 0:
+                            ratio = inter / max(len(eq), len(ec))
+                            mat[q_id, c_id] = np.int16(round((1.35 + 1.45 * ratio) * 2048.0))
+                        else:
+                            mat[q_id, c_id] = np.int16(round(0.25 * 2048.0))
+                    else:
+                        mat[q_id, c_id] = np.int16(round(1.20 * 2048.0))
+                else:
+                    # Hashed multi-group repetition patterns (`q_id >= 162`, e.g. 3+ repeat groups in 7-char verse):
+                    # retain positive semi-isomorphic affinity so `strict_topo` does not zero out 1-2 group matches.
+                    mat[q_id, c_id] = np.int16(round(1.20 * 2048.0))
+        out[L] = mat
+    return out
+
+
+_TOPO_AFFINITY_I16: dict[int, np.ndarray] = _build_topo_affinity_luts()
 
 
 class BucketScanner:
@@ -577,6 +637,7 @@ class BucketScanner:
         top_k_a: int = 80,
         borrows: Sequence[BorrowExpansion] = (),
         top_k_b: int = 20,
+        feedback_spec: Mapping[str, Any] | None = None,
     ) -> tuple[tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]]:
         """Execute exact Channel A (`top_k_a`) and incremental Channel B (`top_k_b`) scan in one pass."""
         if self.size == 0:
@@ -603,13 +664,61 @@ class BucketScanner:
             )
             q_sem[i] = np.uint16(int(sem_masks[i]) & 0xFFFF)
 
+        # Apply interactive feedback prototype boosts & negative syntax/meaning penalties directly to LUTs!
+        strict_topo = False
+        excluded_bpos = np.empty(0, dtype=np.int64)
+        if feedback_spec:
+            strict_topo = bool(feedback_spec.get("strict_topo", False))
+            for proto in feedback_spec.get("pos_prototypes", ()):
+                p_upos = proto.get("coarse_upos", ())
+                p_sems = proto.get("sem_masks", ())
+                weight = float(proto.get("weight", 0.35))
+                for i in range(min(L, len(p_upos))):
+                    target_u = min(11, max(0, int(p_upos[i])))
+                    pos_luts[i] += np.float32(weight * float(w_pos[i])) * (_SIG_UPOS == target_u).astype(np.float32)
+                for i in range(min(L, len(p_sems))):
+                    q_sem[i] = np.uint16(int(q_sem[i]) | (int(p_sems[i]) & 0xFFFF))
+
+            for pen in feedback_spec.get("neg_upos_penalties", ()):
+                p_idx = int(pen["pos"])
+                bad_u = int(pen["upos_id"])
+                strength = float(pen.get("penalty", 0.55))
+                if 0 <= p_idx < L:
+                    pos_luts[p_idx] = np.maximum(
+                        np.float32(0.0),
+                        pos_luts[p_idx] - np.float32(strength) * (_SIG_UPOS == bad_u).astype(np.float32),
+                    )
+
+            for s_pen in feedback_spec.get("neg_sem_penalties", ()):
+                p_idx = int(s_pen["pos"])
+                bad_mask = np.uint16(int(s_pen["sem_mask"]) & 0xFFFF)
+                if 0 <= p_idx < L and (q_sem[p_idx] & ~bad_mask) != 0:
+                    q_sem[p_idx] = np.uint16(q_sem[p_idx] & ~bad_mask)
+
+            excl_lids = feedback_spec.get("exclude_line_ids")
+            if excl_lids:
+                excl_arr = np.array(sorted({int(x) for x in excl_lids}), dtype=np.int32)
+                lid_col = self.records["line_id"]
+                # Bucket records are built in strictly ascending `line_id` order (`np.flatnonzero`):
+                # O(K log N) binary search touches <= K*20 mmap pages instead of faulting the 24.5 MB table!
+                if isinstance(self.records, np.memmap) or self.size > 4096:
+                    cand_pos = np.searchsorted(lid_col, excl_arr)
+                    in_bounds = cand_pos < self.size
+                    if np.any(in_bounds):
+                        valid_pos = cand_pos[in_bounds]
+                        matched = lid_col[valid_pos] == excl_arr[in_bounds]
+                        if np.any(matched):
+                            excluded_bpos = np.unique(valid_pos[matched].astype(np.int64))
+                else:
+                    # Small in-memory synthetic unit-test arrays (which may use unsorted fixture `line_id`s)
+                    excluded_bpos = np.flatnonzero(np.isin(lid_col, excl_arr)).astype(np.int64)
+
         q_rhy = int(rhythm_id) & 0x3F
         rhy_lut = np.zeros(64, dtype=np.float32)
         rhy_lut[q_rhy] = np.float32(0.75)
 
-        q_topo = np.uint8(int(intra_topo_id) & 0xFF)
-        # Strong topology isomorphism bonus guarantees rare double-loop patterns (`中巴之東巴東山`) enter Top-80
-        w_topo = np.float32(3.80 if q_topo != 0 else 0.0)
+        q_topo = int(intra_topo_id) & 0xFF
+        topo_row_i16 = _TOPO_AFFINITY_I16[L][q_topo]
 
         # Build 4 L1-cache-resident 14-bit Pair LUTs (float32 -> fixed-point uint16, scale=2048, max < 26000)
         SCALE = np.float32(2048.0)
@@ -656,7 +765,6 @@ class BucketScanner:
             | (int(q_macro[6]) << 32)
         )
         has_macro = bool(qm_lo64 != 0 or qm_hi64 != 0)
-        w_topo_u16 = np.uint16(round(float(w_topo) * 2048.0))
         w_neg_u16 = np.uint16(round(0.22 * 2048.0)) if has_neg_polarity else np.uint16(0)
 
         # Precompute incremental per-position delta LUTs & masks for <=2 Channel B borrow expansions
@@ -704,12 +812,13 @@ class BucketScanner:
                 ef = np.zeros(0, dtype=np.float32)
                 return ei, ef, []
 
-            raw_a, raw_b, raw_sc, raw_tmp, raw_sem = _SHARED_SCRATCH[chunk_id]
+            raw_a, raw_b, raw_sc, raw_tmp, raw_sem, raw_i32 = _SHARED_SCRATCH[chunk_id]
             u64_a = raw_a[:n_c]
             u64_b = raw_b[:n_c]
             sc_u16 = raw_sc[:n_c]
             tmp_u16 = raw_tmp[:n_c]
             sem_idx = raw_sem[:n_c]
+            work_i32 = raw_i32[:n_c]
 
             # Carry-SWAR fine semantic lanes (zero heap allocation via in-place `out=`)
             np.bitwise_and(self._sem_lo64[s:e], q_lo64, out=u64_a)
@@ -783,8 +892,22 @@ class BucketScanner:
 
             if w_neg_u16 != 0:
                 sc_u16 += self._neg_col[s:e].astype(np.uint16) * w_neg_u16
-            if q_topo != 0:
-                sc_u16 += (self._topo_col[s:e] == q_topo).astype(np.uint16) * w_topo_u16
+
+            t_delta = topo_row_i16[self._topo_col[s:e]]
+            np.copyto(work_i32, sc_u16, casting="unsafe")
+            np.add(work_i32, t_delta, out=work_i32)
+            np.clip(work_i32, 1, 65000, out=work_i32)
+            enforce_topo = bool(strict_topo and q_topo != 0)
+            if enforce_topo:
+                work_i32[t_delta <= 0] = 0
+            chunk_excl: np.ndarray | None = None
+            if excluded_bpos.size > 0:
+                lo_ex = int(np.searchsorted(excluded_bpos, s, side="left"))
+                hi_ex = int(np.searchsorted(excluded_bpos, e, side="left"))
+                if lo_ex < hi_ex:
+                    chunk_excl = excluded_bpos[lo_ex:hi_ex] - s
+                    work_i32[chunk_excl] = 0
+            np.copyto(sc_u16, work_i32, casting="unsafe")
 
             ka = min(eff_ka, n_c)
             if ka < n_c:
@@ -799,19 +922,24 @@ class BucketScanner:
                 c_raw = self._cs_raw[s:e]
                 base_i32 = sc_u16.astype(np.int32)
                 for ops in borrow_specs:
-                    sc_b = base_i32.copy()
+                    np.copyto(work_i32, base_i32)
                     for pos, d_lut, old_m, new_m, ws_i32 in ops:
                         if d_lut is not None:
-                            sc_b += d_lut[c_raw[:, pos]]
+                            work_i32 += d_lut[c_raw[:, pos]]
                         if new_m != old_m:
                             old_hit = (s_mat[:, pos] & old_m) != 0 if old_m != 0 else False
                             new_hit = (s_mat[:, pos] & new_m) != 0
-                            sc_b += new_hit * np.int32(round(ws_i32 * 1.15)) - old_hit * ws_i32
+                            work_i32 += new_hit * np.int32(round(ws_i32 * 1.15)) - old_hit * ws_i32
+                    # Re-apply hard feedback / strict-topology masks so Channel B never resurrects masked rows!
+                    if enforce_topo:
+                        work_i32[t_delta <= 0] = 0
+                    if chunk_excl is not None:
+                        work_i32[chunk_excl] = 0
                     if kb < n_c:
-                        part_b = np.argpartition(sc_b, -kb)[-kb:]
+                        part_b = np.argpartition(work_i32, -kb)[-kb:]
                     else:
                         part_b = np.arange(n_c, dtype=np.int64)
-                    b_chunk_out.append((part_b + s, sc_b[part_b].astype(np.float32) * INV_SCALE))
+                    b_chunk_out.append((part_b + s, work_i32[part_b].astype(np.float32) * INV_SCALE))
 
             return part_a + s, sc_u16[part_a].astype(np.float32) * INV_SCALE, b_chunk_out
 
@@ -823,9 +951,12 @@ class BucketScanner:
             else:
                 chunk_results = [_eval_chunk(0)]
 
-        # Merge exact Top-K for Channel A
+        # Merge exact Top-K for Channel A (dropping zeroed/masked slots)
         all_ia = np.concatenate([r[0] for r in chunk_results])
         all_sa = np.concatenate([r[1] for r in chunk_results])
+        pos_mask_a = all_sa > 0
+        all_ia = all_ia[pos_mask_a]
+        all_sa = all_sa[pos_mask_a]
         if all_ia.size > eff_ka:
             top_a = np.argpartition(all_sa, -eff_ka)[-eff_ka:]
         else:
@@ -839,12 +970,14 @@ class BucketScanner:
         if eff_kb == 0:
             return (final_ia, final_sa), (np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float32))
 
-        # Merge Top-K across up to 2 borrow expansions for Channel B (excluding items already in Channel A top)
+        # Merge Top-K across up to 2 borrow expansions for Channel B (excluding masked/zeroed items & Channel A top)
         a_set = set(int(x) for x in final_ia.tolist())
         b_best_score: dict[int, float] = {}
         for _, _, b_list in chunk_results:
             for ib_arr, sb_arr in b_list:
                 for idx_val, sc_val in zip(ib_arr.tolist(), sb_arr.tolist()):
+                    if sc_val <= 0:
+                        continue
                     iv = int(idx_val)
                     if iv in a_set:
                         continue
