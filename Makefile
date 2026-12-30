@@ -9,16 +9,17 @@ PYTEST := .venv/bin/pytest
 HOST ?= 127.0.0.1
 PORT ?= 8000
 
-.PHONY: help env download build build-s1 test test-e2e bench demo
+.PHONY: help env download build build-s1 test test-e2e bench demo feedback-tune
 
 help:
 	@echo "Cento Lifecycle Targets:"
-	@echo "  make download  - Fetch open-source corpora, Wikisource classics & academic weights (prints license notices)"
-	@echo "  make build     - Run end-to-end offline build pipeline (S1..S8, incremental)"
-	@echo "  make test      - Run full unit test & CI behavioral regression gate suite"
-	@echo "  make test-e2e  - Run Playwright browser E2E suite against running server"
-	@echo "  make bench     - Run 10-concurrency SSE TTFB & p95 latency benchmark"
-	@echo "  make demo      - Warm up ONNX + 4-bucket indexes and start WebUI server on $(HOST):$(PORT)"
+	@echo "  make download      - Fetch open-source corpora, Wikisource classics & academic weights (prints license notices)"
+	@echo "  make build         - Run end-to-end offline build pipeline (S1..S8, incremental)"
+	@echo "  make test          - Run full unit test & CI behavioral regression gate suite"
+	@echo "  make test-e2e      - Run Playwright browser E2E suite against running server"
+	@echo "  make bench         - Run 10-concurrency SSE TTFB & p95 latency benchmark"
+	@echo "  make feedback-tune - Calibrate weights & export hard negatives from user feedback.sqlite"
+	@echo "  make demo          - Warm up ONNX + 4-bucket indexes and start WebUI server on $(HOST):$(PORT)"
 
 env: $(PYTHON)
 
@@ -46,3 +47,6 @@ bench: env
 
 demo: env
 	$(PYTHON) -m cento.cli serve --host $(HOST) --port $(PORT)
+
+feedback-tune: env
+	$(PYTHON) -m cento.cli feedback-tune --apply

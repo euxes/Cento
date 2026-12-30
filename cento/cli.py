@@ -17,7 +17,7 @@ import httpx
 from hypercorn.asyncio import serve as hypercorn_serve
 from hypercorn.config import Config as HypercornConfig
 
-from cento.constants import BUCKETS_DIR, CORPUS_DB_PATH, MODELS_DIR, WEIGHTS_JSON_PATH
+from cento.constants import BUCKETS_DIR, CORPUS_DB_PATH, FEEDBACK_DB_PATH, MODELS_DIR, WEIGHTS_JSON_PATH
 from cento.server.app import DEFAULT_WEB_DIST_DIR, create_app
 from cento.server.engine import CentoEngine, default_intra_op_threads
 from cento.server.store import open_ro_connection
@@ -264,6 +264,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--requests", type=int, default=60, help="Total search requests (default: 60)")
     p_bench.add_argument("--strict", action="store_true", help="Exit non-zero if p95 >= 1.2s or TTFB >= 150ms")
 
+    p_fb = sub.add_parser("feedback-tune", help="Calibrate weights & export hard negatives from user feedback.sqlite")
+    p_fb.add_argument("--feedback-db", default=str(FEEDBACK_DB_PATH), help="Path to feedback.sqlite")
+    p_fb.add_argument("--db", default=str(CORPUS_DB_PATH), help="Path to read-only corpus.sqlite")
+    p_fb.add_argument("--models-dir", default=str(MODELS_DIR), help="Path to ONNX models dir")
+    p_fb.add_argument("--output-weights", default=None, help="Optional target weights.json path")
+    p_fb.add_argument("--hard-negatives-out", default=None, help="Output JSON path for hard negatives")
+    p_fb.add_argument("--trials", type=int, default=80, help="Optuna trial budget (default: 80)")
+    p_fb.add_argument("--apply", action="store_true", help="Write calibrated weights directly to config/weights.json")
+
     return parser
 
 
@@ -276,6 +285,20 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "bench":
         return asyncio.run(_run_bench(args))
+    if args.command == "feedback-tune":
+        from cento.scoring.feedback_tuner import run_feedback_tuning
+
+        report = run_feedback_tuning(
+            feedback_db_path=args.feedback_db,
+            corpus_db_path=args.db,
+            models_dir=args.models_dir,
+            output_weights_path=args.output_weights,
+            hard_negatives_out=args.hard_negatives_out,
+            n_trials=args.trials,
+            apply_weights=bool(args.apply),
+        )
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0
     return asyncio.run(_run_serve(args))
 
 
