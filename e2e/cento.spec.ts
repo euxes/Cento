@@ -82,6 +82,18 @@ test.describe('Cento M8 Classical Poetics WebUI — CI Gate ⑥ E2E Suite', () =
     await expect(anchorCard.getByTestId('grid-row-sem')).toBeVisible()
     await expect(anchorCard.getByTestId('grid-row-tones')).toBeVisible()
 
+    // Regression check: physical mouse-wheel scrolling works inside the 3-column workbench feed
+    const feedBox = await page.locator('.col-feed').boundingBox()
+    expect(feedBox).not.toBeNull()
+    if (feedBox) {
+      await page.mouse.move(feedBox.x + feedBox.width / 2, feedBox.y + Math.min(200, feedBox.height / 2))
+      await page.mouse.wheel(0, 520)
+      await expect
+        .poll(async () => page.locator('.col-feed').evaluate((el) => el.scrollTop))
+        .toBeGreaterThan(300)
+      await page.mouse.wheel(0, -600)
+    }
+
     // Drag the 3 sliders -> verify <50ms client-side reordering with 0 network requests
     const apiRequestsDuringSliders: string[] = []
     const onReq = (req: { url: () => string }) => {
