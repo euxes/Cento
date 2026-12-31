@@ -254,6 +254,7 @@ FUNCTION_CHARS: frozenset[str] = frozenset("之其而以於于不無何相自與
 # Pure structural particles exempt from inter-line same-position collision (e.g. `之 == 之`);
 # negation/adverb/preposition-verb chars (`不/無/以/為/自/相/何/與`) MUST NOT be exempted when repeated identically!
 SAME_POS_EXEMPT_PARTICLES: frozenset[str] = frozenset("之其而於于乎者也哉焉矣")
+CLAUSE_FINAL_PARTICLES: frozenset[str] = frozenset("也矣乎哉焉耶兮耳歟邪")
 CLASSICAL_NEG_CHARS: frozenset[str] = frozenset("無莫不未非靡勿弗")
 
 # Classical correlative / prepositional frame markers (`以 X 為 Y` / `除 X 盡 Y` / `將 X V`)
@@ -349,7 +350,7 @@ DEFECT_CAPS: dict[str, float] = {
     DEFECT_SUSPECT_HEZHANG: 0.03,
     DEFECT_SAME_POS_REPEAT: 0.16,
     DEFECT_CROSS_POS_REPEAT: 0.06,
-    DEFECT_PIANKU: 0.08,
+    DEFECT_PIANKU: 0.18,
     DEFECT_TOPO_MISMATCH: 0.42,
 }
 

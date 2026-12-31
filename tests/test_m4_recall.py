@@ -338,3 +338,91 @@ def test_error_paths_not_swallowed(tmp_path: Path) -> None:
         BucketFaissIndex.from_file("5_P", buckets_dir=tmp_path / "nonexistent")
     with pytest.raises(FileNotFoundError):
         CCPoemQueryEncoder(model_dir=tmp_path / "missing_bert")
+
+
+def test_issue5_tail_particle_topo_row0_and_modifier_head_symmetry() -> None:
+    from cento.constants import CLAUSE_FINAL_PARTICLES, SEM_BIT_LIT_OFFICE
+    from cento.recall.buckets import _TOPO_AFFINITY_I16
+
+    assert CLAUSE_FINAL_PARTICLES == frozenset("也矣乎哉焉耶兮耳歟邪")
+    # Row 0 (`q_topo == 0`) penalizes both adjacent `AA` (`-1.15`) and non-adjacent repeat (`-0.95`)
+    assert np.all(_TOPO_AFFINITY_I16[7][0, 1:] <= np.int16(round(-0.90 * 2048.0)))
+
+    # Build a synthetic 7_P bucket testing:
+    #   row 0: content tail (`新秋過雨月如霜`, tail NOUN=0, func=0)
+    #   row 1: particle tail (`臥雲逋客竟悠哉`, tail PART=10, func=1)
+    #   row 2: single-side non-adjacent repeat (`烟淡烟濃遠近秋`, intra_topo_id=2)
+    #   row 3: `[ADJ+NOUN]` head + `2-2-1-2` lead verb (`浮世除詩盡強名`)
+    recs = np.zeros(4, dtype=BUCKET_RECORD_DTYPE)
+    recs["line_id"] = np.array([10, 11, 12, 13], dtype=np.int32)
+    recs["poem_id"] = np.array([1, 2, 3, 4], dtype=np.int32)
+    recs["flags"] = np.uint8(7 << 1)
+
+    # Row 0: content tail
+    for i, (tb, u, f) in enumerate(((1, 3, 0), (1, 0, 0), (2, 2, 0), (2, 0, 0), (2, 0, 0), (1, 2, 0), (1, 0, 0))):
+        recs[0]["char_sig"][i] = pack_char_sig(tb, u, f)
+    recs[0]["rhythm_neg"] = np.uint8(9)
+    recs[0]["sem_masks"] = np.array([4, 4, 32768, 1, 1, 32768, 1], dtype=np.uint16)
+
+    # Row 1: particle tail (`PART=10, func=1`) — verify no uint16 underflow when content query penalizes `-1.2`!
+    for i, (tb, u, f) in enumerate(((2, 3, 0), (1, 0, 0), (1, 3, 0), (2, 0, 0), (2, 4, 0), (1, 3, 0), (1, 10, 1))):
+        recs[1]["char_sig"][i] = pack_char_sig(tb, u, f)
+    recs[1]["rhythm_neg"] = np.uint8(9)
+    recs[1]["sem_masks"] = np.array([1, 2, 32768, 256, 0, 32768, 0], dtype=np.uint16)
+
+    # Row 2: identical to Row 0 except `intra_topo_id = 2` (unrequested single-side repeat)
+    recs[2] = recs[0]
+    recs[2]["line_id"] = 12
+    recs[2]["intra_topo_id"] = np.uint8(2)
+
+    # Row 3: `浮世除詩盡強名` (`[ADJ+NOUN]` head, `func=1` on pos 2, `VERB` lead on pos 4, `rhy=8`)
+    for i, (tb, u, f) in enumerate(((1, 3, 0), (2, 0, 0), (1, 2, 1), (1, 0, 0), (2, 2, 0), (1, 3, 0), (1, 0, 0))):
+        recs[3]["char_sig"][i] = pack_char_sig(tb, u, f)
+    recs[3]["rhythm_neg"] = np.uint8(8)
+    recs[3]["sem_masks"] = np.array([32768, 4 | SEM_BIT_LIT_OFFICE, 0, SEM_BIT_LIT_OFFICE, 32768, 32768, SEM_BIT_LIT_OFFICE], dtype=np.uint16)
+
+    scanner = BucketScanner("7_P", recs, num_workers=1)
+    try:
+        # 1) Particle-tail query (`流水落花春去也`, tail PART=10) -> Row 1 MUST rank #1 above Row 0!
+        (ia_part, sa_part), _ = scanner.scan_dual_transform(
+            tone_bits=(1, 2, 2, 1, 1, 2, 2),
+            coarse_upos=(3, 0, 3, 0, 0, 2, 10),
+            sem_masks=(32768, 2, 32768, 8, 4, 32768, 0),
+            func_mask=1 << 6,
+            rhythm_id=9,
+            intra_topo_id=0,
+            inferred_role="up",
+            top_k_a=4,
+        )
+        assert int(ia_part[0]) == 1
+        assert float(sa_part[0]) > float(sa_part[list(ia_part).index(0)]) + 2.0
+
+        # 2) Content-tail query (`q_topo == 0`, tail NOUN=0) -> Row 0 > Row 2 (topo penalized) and Row 0 > Row 1 (particle penalized without uint16 wrap!)
+        (ia_cont, sa_cont), _ = scanner.scan_dual_transform(
+            tone_bits=(2, 2, 1, 1, 1, 2, 2),
+            coarse_upos=(3, 0, 2, 0, 0, 2, 0),
+            sem_masks=(4, 4, 32768, 1, 1, 32768, 1),
+            func_mask=0,
+            rhythm_id=9,
+            intra_topo_id=0,
+            inferred_role="up",
+            top_k_a=4,
+        )
+        scores_by_row = {int(idx): float(sc) for idx, sc in zip(ia_cont, sa_cont)}
+        assert scores_by_row[0] > scores_by_row[2] + 0.80
+        assert scores_by_row[0] > scores_by_row[1] + 1.00
+
+        # 3) `[NOUN+NOUN]` query (`暮年作吏寧長策`, `rhy=8`) -> Row 3 (`浮世除詩盡強名`) ranks #1!
+        (ia_mod, _), _ = scanner.scan_dual_transform(
+            tone_bits=(2, 1, 2, 2, 1, 1, 2),
+            coarse_upos=(0, 0, 2, 0, 4, 3, 0),
+            sem_masks=(5, 4, 32768 | SEM_BIT_LIT_OFFICE, SEM_BIT_LIT_OFFICE, 32768, 32768, SEM_BIT_LIT_OFFICE),
+            func_mask=0,
+            rhythm_id=8,
+            intra_topo_id=0,
+            inferred_role="up",
+            top_k_a=4,
+        )
+        assert int(ia_mod[0]) == 3
+    finally:
+        scanner.close()

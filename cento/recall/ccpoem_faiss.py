@@ -110,11 +110,12 @@ def export_ccpoem_int8_onnx(
         return out_path
 
     os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+    import tempfile
     import torch
     from onnxruntime.quantization import QuantType, quantize_dynamic
+    from onnxruntime.quantization.shape_inference import quant_pre_process
     from transformers import BertTokenizer
 
-    fp32_tmp = out_path.with_suffix(".fp32.tmp.onnx")
     tok = BertTokenizer.from_pretrained(str(m_dir))
     base_model = _load_pytorch_ccpoem_model(m_dir, device="cpu", fp16=False)
     cls_id = int(tok.cls_token_id or 101)
@@ -137,29 +138,31 @@ def export_ccpoem_int8_onnx(
     wrapper = _PooledCCPoemWrapper(base_model).eval()
     dummy = tok(["天馬來出月支窟"], padding="max_length", truncation=True, max_length=10, return_tensors="pt")
 
-    with torch.no_grad():
-        torch.onnx.export(
-            wrapper,
-            (dummy["input_ids"], dummy["attention_mask"]),
-            str(fp32_tmp),
-            input_names=["input_ids", "attention_mask"],
-            output_names=["norm_emb"],
-            dynamic_axes={
-                "input_ids": {0: "batch", 1: "seq"},
-                "attention_mask": {0: "batch", 1: "seq"},
-                "norm_emb": {0: "batch"},
-            },
-            opset_version=17,
-            dynamo=False,
+    with tempfile.TemporaryDirectory(prefix="cento_ccpoem_onnx_", dir="/tmp") as tmpdir:
+        fp32_tmp = Path(tmpdir) / "ccpoem_fp32.onnx"
+        prep_tmp = Path(tmpdir) / "ccpoem_prep.onnx"
+        with torch.no_grad():
+            torch.onnx.export(
+                wrapper,
+                (dummy["input_ids"], dummy["attention_mask"]),
+                str(fp32_tmp),
+                input_names=["input_ids", "attention_mask"],
+                output_names=["norm_emb"],
+                dynamic_axes={
+                    "input_ids": {0: "batch", 1: "seq"},
+                    "attention_mask": {0: "batch", 1: "seq"},
+                    "norm_emb": {0: "batch"},
+                },
+                opset_version=17,
+                dynamo=False,
+            )
+        quant_pre_process(str(fp32_tmp), str(prep_tmp), skip_symbolic_shape=True)
+        # Strictly unsigned `QUInt8` (`U8U8`) weights (including 8-bit Gather embeddings, 39 MB) so `x86_64 AVX2` never hits 16-bit `VPMADDUBSW` overflow
+        quantize_dynamic(
+            model_input=str(prep_tmp),
+            model_output=str(out_path),
+            weight_type=QuantType.QUInt8,
         )
-
-    quantize_dynamic(
-        model_input=str(fp32_tmp),
-        model_output=str(out_path),
-        weight_type=QuantType.QUInt8,
-    )
-    fp32_tmp.unlink(missing_ok=True)
-    Path(str(fp32_tmp) + ".data").unlink(missing_ok=True)
     return out_path
 
 
