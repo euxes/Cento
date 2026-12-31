@@ -32,7 +32,12 @@ from cento.constants import (
     RECALL_QUOTA_A,
     RECALL_QUOTA_B,
     RECALL_QUOTA_C,
+    SEM_BIT_COLOR_LIGHT,
+    SEM_BIT_FOOD_GEM,
+    SEM_BIT_GEOGRAPHY,
+    SEM_BIT_LIT_OFFICE,
 )
+from cento.profile.semantics import detect_prepositional_frame_slots
 from cento.recall.borrow_dict import BorrowDictionary, BorrowExpansion, get_default_borrow_dict
 from cento.recall.buckets import (
     BucketScanner,
@@ -205,6 +210,13 @@ class TriChannelRetriever:
         vecs = self.ccpoem_encoder.encode([u_txt, d_txt])
         return float(np.clip(np.dot(vecs[0], vecs[1]), -1.0, 1.0))
 
+    def count_exact_topology_in_bucket(self, bucket_name: str, intra_topo_id: int) -> int:
+        """Return total number of records in `bucket_name` sharing exact `intra_topo_id` (<0.3ms)."""
+        if intra_topo_id <= 0 or bucket_name not in self.scanners:
+            return 0
+        sc = self.scanners[bucket_name]
+        return int(np.count_nonzero(sc._topo_col == np.uint8(intra_topo_id & 0xFF)))
+
     def retrieve(
         self,
         q_prof: Any,
@@ -213,6 +225,7 @@ class TriChannelRetriever:
         top_k_a: int = RECALL_QUOTA_A,
         top_k_b: int = RECALL_QUOTA_B,
         top_k_c: int = RECALL_QUOTA_C,
+        feedback_spec: Mapping[str, Any] | None = None,
     ) -> RecallBatch:
         """Execute tri-channel single-bucket recall for `q_prof` (`LineProfile` or dict)."""
         t0 = time.perf_counter()
@@ -259,14 +272,47 @@ class TriChannelRetriever:
         scanner = self.scanners[target_bucket]
         faiss_idx = self.faiss_indexes.get(target_bucket)
 
-        # Expand Channel B borrow items (<= 2). If none, Channel B quota merges into Channel A (Top-100)!
+        # Expand Channel B borrow items (<= 2) + endogenous prepositional-frame nominalization expansion!
         borrows = (
-            self.borrow_dict.expand_query_borrows(norm_text, sem_masks, coarse_upos, max_expansions=2)
+            list(self.borrow_dict.expand_query_borrows(norm_text, sem_masks, coarse_upos, max_expansions=2))
             if (norm_text and top_k_b > 0)
             else []
         )
+        if norm_text and top_k_b > 0 and len(borrows) < 2 and len(coarse_upos) >= L and len(sem_masks) >= L:
+            f_markers, nom_slots = detect_prepositional_frame_slots(norm_text[:L])
+            if nom_slots:
+                alt_u: dict[int, int] = {}
+                alt_s: dict[int, int] = {}
+                positions: list[int] = []
+                for ns in sorted(nom_slots):
+                    positions.append(ns)
+                    alt_u[ns] = 2 if coarse_upos[ns] == 0 else 0
+                    cultural_bridge = SEM_BIT_LIT_OFFICE | SEM_BIT_FOOD_GEM
+                    color_geo_bridge = SEM_BIT_COLOR_LIGHT | SEM_BIT_GEOGRAPHY
+                    sm = int(sem_masks[ns])
+                    if sm & cultural_bridge:
+                        sm |= cultural_bridge
+                    if sm & color_geo_bridge:
+                        sm |= color_geo_bridge
+                    alt_s[ns] = sm if sm != 0 else (SEM_BIT_LIT_OFFICE | SEM_BIT_FOOD_GEM)
+                for fm in sorted(f_markers):
+                    if fm not in alt_u:
+                        positions.append(fm)
+                        alt_u[fm] = 8 if coarse_upos[fm] != 8 else 2
+                        alt_s[fm] = 0
+                borrows.append(
+                    BorrowExpansion(
+                        positions=tuple(positions),
+                        alt_upos=alt_u,
+                        alt_sem_masks=alt_s,
+                        reason="frame_nominalization",
+                    )
+                )
+
         effective_ka = int(top_k_a + top_k_b) if not borrows else int(top_k_a)
         effective_kb = int(top_k_b) if borrows else 0
+        excl_lids: set[int] = set(int(x) for x in (feedback_spec.get("exclude_line_ids") or ())) if feedback_spec else set()
+        strict_topo_flag: bool = bool(feedback_spec.get("strict_topo", False)) if feedback_spec else False
 
         # Overlap Channel A+B NumPy scan (background) with ONNX query encode + FAISS SQ8 shard dispatch
         ab_fut = self._async_pool.submit(
@@ -279,9 +325,10 @@ class TriChannelRetriever:
             intra_topo_id=intra_topo_id,
             inferred_role=inferred_role,
             has_neg_polarity=has_neg,
-            top_k_a=effective_ka + 1,
+            top_k_a=effective_ka + 1 + len(excl_lids),
             borrows=borrows,
             top_k_b=effective_kb,
+            feedback_spec=feedback_spec,
         )
 
         q_vec: np.ndarray | None = None
@@ -310,7 +357,7 @@ class TriChannelRetriever:
             if count_a >= effective_ka:
                 break
             lid = int(recs[b_pos]["line_id"])
-            if lid == q_line_id:
+            if lid == q_line_id or lid in excl_lids or raw_sc <= 0:
                 continue
             count_a += 1
             merged_by_lid[lid] = {
@@ -323,8 +370,10 @@ class TriChannelRetriever:
         for b_pos, raw_sc in zip(pos_b.tolist(), sc_b.tolist()):
             if count_b >= effective_kb:
                 break
+            if strict_topo_flag and intra_topo_id != 0 and int(recs[b_pos]["intra_topo_id"]) == 0:
+                continue
             lid = int(recs[b_pos]["line_id"])
-            if lid == q_line_id:
+            if lid == q_line_id or lid in excl_lids or raw_sc <= 0:
                 continue
             count_b += 1
             norm_sc = min(1.0, float(raw_sc) / max_sc_a)
@@ -344,8 +393,10 @@ class TriChannelRetriever:
         for b_pos, cos_val in zip(pos_c.tolist(), cos_c.tolist()):
             if count_c >= top_k_c:
                 break
+            if strict_topo_flag and intra_topo_id != 0 and int(recs[b_pos]["intra_topo_id"]) == 0:
+                continue
             lid = int(recs[b_pos]["line_id"])
-            if lid == q_line_id:
+            if lid == q_line_id or lid in excl_lids:
                 continue
             count_c += 1
             entry = merged_by_lid.get(lid)

@@ -48,9 +48,16 @@ from cento.constants import (
     COARSE_UPOS,
     COARSE_UPOS_LABELS_SIMP,
     COARSE_UPOS_LABELS_TRAD,
+    CONFIG_DIR,
     CORPUS_DB_PATH,
+    DATA_DIR,
     DATASETS_DIR,
+    DEFECT_CROSS_POS_REPEAT,
     DEFECT_FULL_HEZHANG,
+    DEFECT_PARTIAL_YIZHONG,
+    DEFECT_SAME_POS_REPEAT,
+    DEFECT_TOPO_MISMATCH,
+    FEEDBACK_DB_PATH,
     MODELS_DIR,
     RERANK_TOP_K,
     SEMANTIC_CLASSES,
@@ -80,14 +87,18 @@ from cento.server.schemas import (
     RecallPreviewItemDict,
     RerankEventDict,
     ScoredCandidateDict,
+    ValidationError,
     compute_composite_score,
     to_trad_tags,
     validate_couplet_pair,
     validate_poem_line,
 )
+from cento.server.feedback import FeedbackStore, compile_feedback_spec
 from cento.server.store import (
     fetch_corpus_counts,
+    fetch_line_meta,
     fetch_lines_meta,
+    fetch_origin_couplet_partners,
     find_same_poem_ids,
     get_connection,
     t2s,
@@ -252,6 +263,8 @@ class _EnrichedCandidate:
         "recall_score",
         "ccpoem_cos",
         "channels",
+        "is_same_poem",
+        "is_origin_couplet",
     )
 
     def __init__(
@@ -281,6 +294,8 @@ class _EnrichedCandidate:
         self.ccpoem_cos: float = float(getattr(raw, "ccpoem_cos", 0.0))
         raw_channels = getattr(raw, "channels", None)
         self.channels: list[str] = list(raw_channels) if raw_channels is not None else ["A"]
+        self.is_same_poem: bool = bool(getattr(raw, "is_same_poem", False))
+        self.is_origin_couplet: bool = bool(getattr(raw, "is_origin_couplet", False))
 
     @property
     def profile(self) -> Any:
@@ -611,6 +626,7 @@ class CentoEngine:
         buckets_dir: Path | str | None = None,
         models_dir: Path | str | None = None,
         datasets_dir: Path | str | None = None,
+        feedback_db_path: Path | str | None = None,
         profiler: Any | None = None,
         retriever: Any | None = None,
         reranker: Any | None = None,
@@ -620,24 +636,20 @@ class CentoEngine:
         rerank_concurrency: int = DEFAULT_RERANK_CONCURRENCY,
         rerank_timeout_sec: float = DEFAULT_RERANK_TIMEOUT_SEC,
     ) -> None:
-        env_data = Path(os.environ["CENTO_DATA_DIR"]) if os.environ.get("CENTO_DATA_DIR") else None
-        env_cfg = Path(os.environ["CENTO_CONFIG_DIR"]) if os.environ.get("CENTO_CONFIG_DIR") else None
+        base_data = Path(os.environ.get("CENTO_DATA_DIR") or DATA_DIR)
+        base_cfg = Path(os.environ.get("CENTO_CONFIG_DIR") or CONFIG_DIR)
 
-        self.db_path = Path(
-            db_path if db_path is not None else ((env_data / "processed" / "corpus.sqlite") if env_data else CORPUS_DB_PATH)
+        self.db_path = Path(db_path) if db_path is not None else (base_data / "processed" / "corpus.sqlite")
+        self.weights_path = Path(weights_path) if weights_path is not None else (base_cfg / "weights.json")
+        self.buckets_dir = Path(buckets_dir) if buckets_dir is not None else (base_data / "processed" / "buckets")
+        self.models_dir = Path(models_dir) if models_dir is not None else (base_data / "models")
+        self.datasets_dir = Path(datasets_dir) if datasets_dir is not None else (base_data / "processed" / "datasets")
+        resolved_fb_db = Path(
+            feedback_db_path
+            or os.environ.get("CENTO_FEEDBACK_DB")
+            or (base_data / "feedback" / "feedback.sqlite")
         )
-        self.weights_path = Path(
-            weights_path if weights_path is not None else ((env_cfg / "weights.json") if env_cfg else WEIGHTS_JSON_PATH)
-        )
-        self.buckets_dir = Path(
-            buckets_dir if buckets_dir is not None else ((env_data / "processed" / "buckets") if env_data else BUCKETS_DIR)
-        )
-        self.models_dir = Path(
-            models_dir if models_dir is not None else ((env_data / "models") if env_data else MODELS_DIR)
-        )
-        self.datasets_dir = Path(
-            datasets_dir if datasets_dir is not None else ((env_data / "processed" / "datasets") if env_data else DATASETS_DIR)
-        )
+        self.feedback_store = FeedbackStore(resolved_fb_db)
 
         self.intra_op_threads: int = (
             int(intra_op_num_threads)
@@ -889,25 +901,87 @@ class CentoEngine:
     def _recall_and_enrich_sync(
         self,
         q_prof: Any,
-    ) -> tuple[RecallEventDict, list[_EnrichedCandidate], set[int]]:
+        feedback_spec: dict[str, Any] | None = None,
+    ) -> tuple[RecallEventDict, list[_EnrichedCandidate], set[int], set[int]]:
         t0 = time.perf_counter()
-        batch = self._retriever.retrieve(q_prof)
+        if feedback_spec is not None and self._check_param(self._retriever.retrieve, "feedback_spec"):
+            batch = self._retriever.retrieve(q_prof, feedback_spec=feedback_spec)
+        else:
+            batch = self._retriever.retrieve(q_prof)
         raw_cands = list(getattr(batch, "candidates", []))
         cand_ids = [int(getattr(c, "line_id")) for c in raw_cands]
 
-        meta_map = fetch_lines_meta(cand_ids, db_path=self.db_path)
+        meta_map = fetch_lines_meta(cand_ids, db_path=self.db_path) if self.db_path.is_file() else {}
         q_role = str(getattr(q_prof, "inferred_role", "up"))
         cand_role = "down" if q_role == "up" else "up"
+        q_norm = str(getattr(q_prof, "norm_text", ""))
+        excl_ids: set[int] = set(int(x) for x in (feedback_spec.get("exclude_line_ids") or ())) if feedback_spec else set()
 
         enriched: list[_EnrichedCandidate] = [
             _EnrichedCandidate(rc, meta_map.get(int(getattr(rc, "line_id"))), cand_role)
             for rc in raw_cands
+            if int(getattr(rc, "line_id", -1)) not in excl_ids
         ]
-        same_poem_ids = find_same_poem_ids(
-            str(getattr(q_prof, "norm_text", "")),
-            [ec.poem_id for ec in enriched],
-            db_path=self.db_path,
+        existing_by_lid: dict[int, _EnrichedCandidate] = {ec.line_id: ec for ec in enriched}
+
+        # Channel O (Origin Couplet Direct Oracle): guarantee canonical same-couplet partner is never lost!
+        origin_partner_lids: set[int] = set()
+        origin_count = 0
+        if q_norm and self.db_path.is_file():
+            origin_rows = fetch_origin_couplet_partners(q_norm, db_path=self.db_path)
+            req_tail_bit = TONE_BIT_P if cand_role == "down" else TONE_BIT_Z
+            for orig in origin_rows:
+                olid = int(orig["line_id"])
+                if olid in existing_by_lid:
+                    origin_partner_lids.add(olid)
+                    ec_exist = existing_by_lid[olid]
+                    if "O" not in ec_exist.channels:
+                        ec_exist.channels.append("O")
+                    origin_count += 1
+                    continue
+                if olid in excl_ids:
+                    continue
+                try:
+                    o_prof, _ = self._profile_sync(str(orig["text_trad"]), False)
+                except (ValidationError, ValueError, RuntimeError) as exc:
+                    logger.warning("Channel O skipped unprofilable partner line_id=%d: %s", olid, exc)
+                    continue
+                o_tbits = getattr(o_prof, "tone_bits", ())
+                tail_ok = bool(o_tbits and (int(o_tbits[-1]) & req_tail_bit) != 0)
+                if not tail_ok:
+                    # Skip non-antithetical quatrain/ancient-verse opening pairs with same-tone tails
+                    # (e.g. `中巴之東巴東山`[平] / `江水開闢流其間`[平])
+                    continue
+                origin_partner_lids.add(olid)
+                o_cos = 0.0
+                if getattr(self._retriever, "ccpoem_encoder", None) is not None:
+                    try:
+                        o_cos = float(self._retriever.compute_pair_cosine(q_prof, o_prof))
+                    except (ValueError, RuntimeError) as exc:
+                        logger.warning("Channel O pair cosine failed for line_id=%d: %s", olid, exc)
+                        o_cos = 0.0
+                ec_orig = _EnrichedCandidate(o_prof, orig, cand_role)
+                ec_orig.line_id = olid
+                ec_orig.poem_id = int(orig["poem_id"])
+                ec_orig.ccpoem_cos = o_cos
+                ec_orig.recall_score = 1.0
+                ec_orig.channels = ["O"]
+                origin_count += 1
+                enriched.insert(0, ec_orig)
+                existing_by_lid[olid] = ec_orig
+
+        same_poem_ids = (
+            find_same_poem_ids(
+                q_norm,
+                [ec.poem_id for ec in enriched],
+                db_path=self.db_path,
+            )
+            if self.db_path.is_file()
+            else set()
         )
+        for ec in enriched:
+            ec.is_origin_couplet = ec.line_id in origin_partner_lids
+            ec.is_same_poem = (ec.poem_id in same_poem_ids) or ec.is_origin_couplet
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
         preview_top10: list[RecallPreviewItemDict] = []
@@ -933,6 +1007,7 @@ class CentoEngine:
             "A": int(raw_ch_counts.get("A", 0)),
             "B": int(raw_ch_counts.get("B", 0)),
             "C": int(raw_ch_counts.get("C", 0)),
+            "O": origin_count,
         }
         target_bucket = str(
             getattr(batch, "target_bucket", None)
@@ -946,7 +1021,7 @@ class CentoEngine:
             "latency_ms": round(elapsed_ms, 2),
             "preview_top10": preview_top10,
         }
-        return recall_event, enriched, same_poem_ids
+        return recall_event, enriched, same_poem_ids, origin_partner_lids
 
     # ------------------------------------------------------------------
     # Rerank + M6 Scoring (with Semaphore(2) & 1.5s Timeout Degradation)
@@ -1082,30 +1157,33 @@ class CentoEngine:
         same_poem_ids: set[int],
         weights: dict[str, Any],
         cancel_flag: threading.Event,
-    ) -> list[ScoredCandidateDict]:
+        *,
+        origin_partner_lids: set[int] | None = None,
+        positive_fb_lids: set[int] | None = None,
+        strict_topo: bool = False,
+        strict_no_repeat: bool = False,
+    ) -> tuple[list[ScoredCandidateDict], list[ScoredCandidateDict]]:
         if cancel_flag.is_set() or not candidates:
-            return []
+            return [], []
 
+        sc_kwargs: dict[str, Any] = {"rerank_outputs": rerank_outputs}
         if self._check_param(self._scorer.score_candidates, "weights_override"):
-            raw_list = self._scorer.score_candidates(
-                q_prof,
-                candidates,
-                rerank_outputs=rerank_outputs,
-                weights_override=weights,
-            )
-        else:
-            raw_list = self._scorer.score_candidates(
-                q_prof,
-                candidates,
-                rerank_outputs=rerank_outputs,
-            )
+            sc_kwargs["weights_override"] = weights
+        if self._check_param(self._scorer.score_candidates, "top_k"):
+            sc_kwargs["top_k"] = 0
+        raw_list = self._scorer.score_candidates(q_prof, candidates, **sc_kwargs)
+
+        orig_set = origin_partner_lids or set()
+        pos_set = positive_fb_lids or set()
+        q_topo = int(getattr(q_prof, "intra_topo_id", 0))
 
         by_lid: dict[int, _EnrichedCandidate] = {c.line_id: c for c in candidates}
         normalized: list[ScoredCandidateDict] = []
+        origin_scored: list[ScoredCandidateDict] = []
+
         for idx, item in enumerate(raw_list):
             lid = int(item.get("line_id", candidates[idx].line_id if idx < len(candidates) else -1))
             ec = by_lid.get(lid) or (candidates[idx] if idx < len(candidates) else None)
-            # Fast-path when M6 `CoupletScorer` already emitted canonical `ScoredCandidateDict` + `char_grid`
             if (
                 isinstance(item, dict)
                 and "char_grid" in item
@@ -1127,27 +1205,42 @@ class CentoEngine:
                     if not item.get("dynasty"):
                         item["dynasty"] = ec.dynasty
                     item["has_variant"] = bool(item.get("has_variant", False) or ec.has_variant)
-                normalized.append(item)  # type: ignore[arg-type]
+                cand_dict: ScoredCandidateDict = item  # type: ignore[assignment]
             else:
-                normalized.append(
-                    self._normalize_candidate_dict(item, ec, q_prof, same_poem_ids, weights)
-                )
+                cand_dict = self._normalize_candidate_dict(item, ec, q_prof, same_poem_ids, weights)
 
-        # Full Hezhang strictly sinks to bottom (§1.2), then sort descending by total_score
+            is_orig = lid in orig_set
+            cand_dict["is_origin_couplet"] = is_orig
+            cand_dict["feedback_verdict"] = "up" if lid in pos_set else None
+            if is_orig:
+                origin_scored.append(cand_dict)
+
+            if strict_topo and q_topo != 0 and not is_orig and DEFECT_TOPO_MISMATCH in cand_dict.get("defects", ()):
+                continue
+            if strict_no_repeat and not is_orig and any(
+                d in cand_dict.get("defects", ())
+                for d in (DEFECT_SAME_POS_REPEAT, DEFECT_CROSS_POS_REPEAT, DEFECT_PARTIAL_YIZHONG)
+            ):
+                continue
+
+            normalized.append(cand_dict)
+
+        # User-endorsed positive benchmarks get gentle priority boost while Full Hezhang always sinks
         normalized.sort(
             key=lambda c: (
-                1 if DEFECT_FULL_HEZHANG in c["defects"] else 0,
-                -c["total_score"],
+                1 if DEFECT_FULL_HEZHANG in c.get("defects", ()) else 0,
+                -(float(c["total_score"]) + (0.06 if c.get("feedback_verdict") == "up" else 0.0)),
                 c["line_id"],
             )
         )
-        return normalized[:RERANK_TOP_K]
+        return normalized[:RERANK_TOP_K], origin_scored
 
     async def stream_search(
         self,
         raw_query: str,
         *,
         flip_role: bool = False,
+        strict_topo: bool = False,
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
         """Validate input and stream `profile` -> `recall` -> `rerank` SSE events."""
         clean_query = validate_poem_line(raw_query, field_name="query")
@@ -1159,37 +1252,62 @@ class CentoEngine:
             weights["w_b"],
             weights["beta_topo"],
         )
-        search_key = (clean_query, bool(flip_role), weights_sig)
 
-        hit, cached_blob = self.search_cache.get(search_key)
-        if hit and not self.degraded_mode:
-            p_ev, r_ev, rr_ev = json.loads(zlib.decompress(cached_blob).decode("utf-8"))
-            p_ev["latency_ms"] = 0.05
-            r_ev["latency_ms"] = 0.05
-            rr_ev["latency_ms"] = 0.10
-            yield ("profile", p_ev)
-            yield ("recall", r_ev)
-            yield ("rerank", rr_ev)
-            return
+        # Check whether query has active user feedback before deciding cache eligibility
+        q_prof_preview, profile_event = await asyncio.to_thread(
+            self._profile_sync,
+            clean_query,
+            bool(flip_role),
+        )
+        q_norm = str(profile_event["norm_text"])
+        q_role = str(profile_event["inferred_role"])
+        fb_events = await asyncio.to_thread(
+            self.feedback_store.list_query_feedback,
+            q_norm,
+            q_role,
+        )
+        fb_spec, fb_summary = compile_feedback_spec(
+            fb_events,
+            q_prof_preview,
+            force_strict_topo=bool(strict_topo),
+        )
+
+        eff_strict_topo = bool(fb_summary.get("strict_topo", False))
+        use_shared_cache = not bool(fb_summary["active"])
+        search_key = (clean_query, bool(flip_role), eff_strict_topo, weights_sig)
+
+        if use_shared_cache:
+            hit, cached_blob = self.search_cache.get(search_key)
+            if hit and not self.degraded_mode:
+                p_ev, r_ev, rr_ev = json.loads(zlib.decompress(cached_blob).decode("utf-8"))
+                p_ev["latency_ms"] = 0.05
+                r_ev["latency_ms"] = 0.05
+                rr_ev["latency_ms"] = 0.10
+                rr_ev["feedback_summary"] = fb_summary
+                yield ("profile", p_ev)
+                yield ("recall", r_ev)
+                yield ("rerank", rr_ev)
+                return
 
         cancel_flag = threading.Event()
-        q_prof: Any = None
+        q_prof: Any = q_prof_preview
         enriched: list[_EnrichedCandidate] | None = None
         rerank_outputs: list[dict[str, float]] | None = None
 
         try:
             # Stage 1: Profile (<15ms)
-            q_prof, profile_event = await asyncio.to_thread(
-                self._profile_sync,
-                clean_query,
-                bool(flip_role),
-            )
             yield ("profile", profile_event)
 
-            # Stage 2: 4-Bucket Tri-Channel Recall (<30ms)
-            recall_event, enriched, same_poem_ids = await asyncio.to_thread(
+            # Stage 2: 4-Bucket Tri-Channel + Channel O Origin Oracle Recall (<30ms)
+            (
+                recall_event,
+                enriched,
+                same_poem_ids,
+                origin_partner_lids,
+            ) = await asyncio.to_thread(
                 self._recall_and_enrich_sync,
                 q_prof,
+                fb_spec,
             )
             yield ("recall", recall_event)
 
@@ -1198,11 +1316,12 @@ class CentoEngine:
             degraded = False
             degrade_reason: str | None = None
             acquired = False
+            all_to_rerank = list(enriched or [])
 
             if self._reranker is None:
                 degraded = True
                 degrade_reason = self._reranker_unavailable_reason or "reranker_unavailable"
-            elif enriched:
+            elif all_to_rerank:
                 try:
                     await asyncio.wait_for(
                         self._rerank_sem.acquire(),
@@ -1220,11 +1339,11 @@ class CentoEngine:
                     )
 
             try:
-                if not degraded and self._reranker is not None and enriched:
+                if not degraded and self._reranker is not None and all_to_rerank:
                     rerank_outputs = await asyncio.to_thread(
                         self._run_rerank_pairs_sync,
                         q_prof,
-                        enriched,
+                        all_to_rerank,
                         cancel_flag,
                     )
                 else:
@@ -1233,7 +1352,8 @@ class CentoEngine:
                 if acquired:
                     self._rerank_sem.release()
 
-            scored_top100 = await asyncio.to_thread(
+            pos_fb_set = set(int(x) for x in (fb_summary.get("positive_line_ids") or ()))
+            scored_top100, origin_scored = await asyncio.to_thread(
                 self._score_candidates_sync,
                 q_prof,
                 enriched or [],
@@ -1241,7 +1361,49 @@ class CentoEngine:
                 same_poem_ids,
                 weights,
                 cancel_flag,
+                origin_partner_lids=origin_partner_lids,
+                positive_fb_lids=pos_fb_set,
+                strict_topo=eff_strict_topo,
+                strict_no_repeat=bool(fb_summary.get("strict_no_repeat", False)),
             )
+
+            # Filter out non-parallel quatrain/ancient-verse opening pairs (e.g. `江水開闢流其間`, score 0.087)
+            # and late-anthology non-parallel cento citations (score < 0.35 when a real couplet exists)
+            origin_scored.sort(key=lambda c: (-float(c["total_score"]), int(c["poem_id"])))
+            origin_scored = [c for c in origin_scored if float(c["total_score"]) >= 0.25]
+            if len(origin_scored) > 1 and float(origin_scored[0]["total_score"]) >= 0.50:
+                origin_scored = [c for c in origin_scored if float(c["total_score"]) >= 0.35]
+
+            q_topo_id = int(profile_event.get("intra_topo_id", 0))
+            topo_summary = None
+            if q_topo_id > 0:
+                cnt_fn = getattr(self._retriever, "count_exact_topology_in_bucket", None)
+                exact_bucket_cnt = (
+                    int(cnt_fn(recall_event["target_bucket"], q_topo_id))
+                    if callable(cnt_fn)
+                    else sum(1 for c in scored_top100 if c.get("intra_topo_valid"))
+                )
+                qual_cnt = sum(
+                    1
+                    for c in scored_top100
+                    if c.get("intra_topo_valid") and not c.get("defects") and not c.get("is_same_poem")
+                )
+                if exact_bucket_cnt <= 5:
+                    note_t = f"此句含特殊複字回環句格，全唐宋詩對偶庫中嚴格同格且無疵者僅覓得 {qual_cnt} 副（同格共 {exact_bucket_cnt} 句）；其餘未應重字之句已作降階標示。"
+                    note_s = f"此句含特殊复字回环句格，全唐宋诗对偶库中严格同格且无疵者仅觅得 {qual_cnt} 副（同格共 {exact_bucket_cnt} 句）；其余未应重字之句已作降阶标示。"
+                else:
+                    note_t = f"此句含句內複字格，對偶庫中共有 {exact_bucket_cnt} 句同格詩句，當前前百名內無疵同格佳對 {qual_cnt} 副。"
+                    note_s = f"此句含句内复字格，对偶库中共有 {exact_bucket_cnt} 句同格诗句，当前前百名内无疵同格佳对 {qual_cnt} 副。"
+                topo_summary = {
+                    "has_query_topo": True,
+                    "intra_topo_id": q_topo_id,
+                    "exact_bucket_count": exact_bucket_cnt,
+                    "qualified_count": qual_cnt,
+                    "strict_topo_active": bool(fb_summary.get("strict_topo", False)),
+                    "note_trad": note_t,
+                    "note_simp": note_s,
+                }
+
             rerank_ms = (time.perf_counter() - t_rerank) * 1000.0
 
             rerank_event: RerankEventDict = {
@@ -1250,9 +1412,12 @@ class CentoEngine:
                 "latency_ms": round(rerank_ms, 2),
                 "weights": weights,
                 "candidates": scored_top100,
+                "origin_couplets": origin_scored,
+                "topo_summary": topo_summary,
+                "feedback_summary": fb_summary,
             }
 
-            if not degraded:
+            if not degraded and use_shared_cache:
                 compact_bytes = zlib.compress(
                     json.dumps(
                         (profile_event, recall_event, rerank_event),
@@ -1562,6 +1727,148 @@ class CentoEngine:
         close_fn = getattr(self._retriever, "close", None)
         if callable(close_fn):
             close_fn()
+
+    def record_feedback_sync(
+        self,
+        *,
+        raw_query: Any,
+        flip_role: bool = False,
+        candidate_line_id: Any,
+        candidate_trad: Any | None = None,
+        verdict: Any,
+        reason: Any | None = None,
+        note: Any = "",
+    ) -> dict[str, Any]:
+        """Validate, enrich candidate linguistic features, and persist feedback judgment."""
+        clean_q = validate_poem_line(raw_query, field_name="query")
+        q_prof, q_ev = self._profile_sync(clean_q, bool(flip_role))
+        q_norm = str(q_ev["norm_text"])
+        q_role = str(q_ev["inferred_role"])
+
+        if not isinstance(candidate_line_id, int) or isinstance(candidate_line_id, bool) or candidate_line_id < 0:
+            raise ValidationError(
+                "invalid_line_id",
+                f"candidate_line_id 必須為非負整數，當前為 {candidate_line_id!r}",
+                detail={"field": "candidate_line_id"},
+            )
+
+        if not isinstance(verdict, str) or not verdict.strip():
+            raise ValidationError(
+                "invalid_verdict",
+                f"verdict 必須為 'up'、'down' 或 'clear'，當前為 {verdict!r}",
+                detail={"field": "verdict"},
+            )
+        verdict_str = verdict.strip()
+        if verdict_str == "clear":
+            res = self.feedback_store.record_feedback(
+                query_trad=q_norm,
+                query_role=q_role,
+                candidate_line_id=candidate_line_id,
+                candidate_trad=q_norm,
+                verdict="clear",
+            )
+            items = self.feedback_store.list_query_feedback(q_norm, q_role)
+            _, summary = compile_feedback_spec(items, q_prof)
+            res["feedback_summary"] = summary
+            return res
+
+        if candidate_trad is not None and not isinstance(candidate_trad, str):
+            raise ValidationError(
+                "invalid_type",
+                "candidate_trad 必須為字符串",
+                detail={"field": "candidate_trad"},
+            )
+        if reason is not None and not isinstance(reason, str):
+            raise ValidationError(
+                "invalid_reason",
+                "reason 必須為字符串",
+                detail={"field": "reason"},
+            )
+        if note is not None and not isinstance(note, str):
+            raise ValidationError(
+                "invalid_type",
+                "note 必須為字符串",
+                detail={"field": "note"},
+            )
+
+        cand_txt = (candidate_trad or "").strip()
+        if not cand_txt and self.db_path.is_file():
+            meta = fetch_line_meta(candidate_line_id, db_path=self.db_path)
+            if meta:
+                cand_txt = str(meta["text_trad"])
+        if not cand_txt:
+            raise ValidationError(
+                "missing_candidate_text",
+                "未提供 candidate_trad 且在詩庫中未查到對應 candidate_line_id",
+                detail={"candidate_line_id": candidate_line_id},
+            )
+
+        cand_txt = validate_poem_line(cand_txt, field_name="candidate_trad")
+        if len(cand_txt) != len(q_norm):
+            raise ValidationError(
+                "length_mismatch",
+                "候選句字數必須與查詢句一致",
+                detail={"query_length": len(q_norm), "candidate_length": len(cand_txt)},
+            )
+
+        c_prof, c_ev = self._profile_sync(cand_txt, False)
+        c_norm = str(c_ev["norm_text"])
+        c_upos = [int(x) for x in getattr(c_prof, "coarse_upos", ())]
+        c_sems = [int(x) for x in getattr(c_prof, "sem_masks", ())]
+
+        res = self.feedback_store.record_feedback(
+            query_trad=q_norm,
+            query_role=q_role,
+            candidate_line_id=candidate_line_id,
+            candidate_trad=c_norm,
+            verdict=verdict_str,
+            reason=reason.strip() if reason else None,
+            cand_coarse_upos=c_upos,
+            cand_sem_masks=c_sems,
+            note=note or "",
+        )
+        items = self.feedback_store.list_query_feedback(q_norm, q_role)
+        _, summary = compile_feedback_spec(items, q_prof)
+        res["feedback_summary"] = summary
+        return res
+
+    def get_query_feedback_sync(
+        self,
+        raw_query: Any,
+        *,
+        flip_role: bool = False,
+    ) -> dict[str, Any]:
+        clean_q = validate_poem_line(raw_query, field_name="query")
+        q_prof, q_ev = self._profile_sync(clean_q, bool(flip_role))
+        q_norm = str(q_ev["norm_text"])
+        q_role = str(q_ev["inferred_role"])
+        items = self.feedback_store.list_query_feedback(q_norm, q_role)
+        _, summary = compile_feedback_spec(items, q_prof)
+        return {
+            "query_trad": q_norm,
+            "query_role": q_role,
+            "items": items,
+            "feedback_summary": summary,
+            "global_stats": self.feedback_store.global_stats(),
+        }
+
+    def clear_query_feedback_sync(
+        self,
+        raw_query: Any,
+        *,
+        flip_role: bool | None = None,
+    ) -> dict[str, Any]:
+        clean_q = validate_poem_line(raw_query, field_name="query")
+        q_prof, q_ev = self._profile_sync(clean_q, bool(flip_role))
+        q_norm = str(q_ev["norm_text"])
+        q_role = str(q_ev["inferred_role"]) if flip_role is not None else None
+        deleted = self.feedback_store.clear_query_feedback(q_norm, q_role)
+        _, summary = compile_feedback_spec([], q_prof)
+        return {
+            "query_trad": q_norm,
+            "deleted": deleted,
+            "feedback_summary": summary,
+        }
 
     def stats_snapshot(self) -> HealthzResponseDict:
         """Build `/healthz` and `/api/stats` telemetry snapshot."""

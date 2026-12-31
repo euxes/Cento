@@ -249,12 +249,18 @@ def build_corpus_profiles(
 
     dev = _select_device(device)
     src_dir = str(hf_model_dir) if Path(hf_model_dir).is_dir() else "KoichiYasuoka/roberta-classical-chinese-base-upos"
-    model = AutoModelForTokenClassification.from_pretrained(src_dir)
-    model.eval()
-    if dev in ("mps", "cuda"):
-        model.to(device=dev, dtype=torch.float16)
-    else:
-        model.to(device=dev)
+    model: Any | None = None
+
+    def _get_model() -> Any:
+        nonlocal model
+        if model is None:
+            model = AutoModelForTokenClassification.from_pretrained(src_dir)
+            model.eval()
+            if dev in ("mps", "cuda"):
+                model.to(device=dev, dtype=torch.float16)
+            else:
+                model.to(device=dev)
+        return model
 
     def _infer_unique_group(texts: list[str], L: int) -> np.ndarray:
         """Infer pred label IDs `[M, L]` (`uint8`) on M4 MPS fp16 (+ optional CPU AMX ONNX INT8 assist)."""
@@ -323,10 +329,11 @@ def build_corpus_profiles(
             cpu_fut = pool.submit(_run_cpu_slice, split_idx, M) if use_hybrid else None
 
             with torch.inference_mode():
+                mdl = _get_model()
                 for start in range(0, split_idx, batch_size):
                     end = min(start + batch_size, split_idx)
                     batch_gpu = ids_tensor[start:end].to(dev, non_blocking=True)
-                    logits = model(input_ids=batch_gpu).logits
+                    logits = mdl(input_ids=batch_gpu).logits
                     pred_gpu = logits[:, 1 : L + 1, :].argmax(dim=-1).to(torch.uint8)
                     pending_chunks.append((start, end, pred_gpu))
 
@@ -349,13 +356,31 @@ def build_corpus_profiles(
         print(f"  [{L}-char DONE] {M:,} lines in {tot_dt:.1f}s ({M/max(1e-6, tot_dt):,.0f} combined lines/s)", flush=True)
         return preds_out
 
-    preds_5 = _infer_unique_group(unique_5, 5)
-    preds_7 = _infer_unique_group(unique_7, 7)
+    cache_p5 = out_dir / "raw_upos_preds_5.npy"
+    cache_p7 = out_dir / "raw_upos_preds_7.npy"
+    if limit is None and cache_p5.is_file() and cache_p7.is_file():
+        cached_5 = np.load(cache_p5)
+        cached_7 = np.load(cache_p7)
+        if cached_5.shape == (len(unique_5), 5) and cached_7.shape == (len(unique_7), 7):
+            print("[M2 batch_build] Reusing cached raw 83-class UPOS predictions!", flush=True)
+            preds_5, preds_7 = cached_5, cached_7
+        else:
+            preds_5 = _infer_unique_group(unique_5, 5)
+            preds_7 = _infer_unique_group(unique_7, 7)
+            np.save(cache_p5, preds_5)
+            np.save(cache_p7, preds_7)
+    else:
+        preds_5 = _infer_unique_group(unique_5, 5)
+        preds_7 = _infer_unique_group(unique_7, 7)
+        if limit is None:
+            np.save(cache_p5, preds_5)
+            np.save(cache_p7, preds_7)
 
-    # Free GPU memory promptly
-    del model
-    if dev == "mps":
-        torch.mps.empty_cache()
+    # Free GPU memory promptly if PyTorch model was loaded
+    if model is not None:
+        del model
+        if dev == "mps":
+            torch.mps.empty_cache()
 
     # 4. Decode rhythm, coarse UPOS, dynamic semantic masks, and intra-line topology for unique texts,
     #    then scatter into contiguous [0..N-1] arrays!
@@ -378,7 +403,7 @@ def build_corpus_profiles(
             _, tid = compute_intra_topo(txt)
 
             u_upos[idx_u, :L] = res.coarse_upos
-            u_func[idx_u] = res.func_mask
+            u_func[idx_u] = int(res.func_mask)
             u_neg[idx_u] = 1 if res.has_neg_polarity else 0
             u_rhy[idx_u] = res.rhythm_id
             u_topo[idx_u] = tid

@@ -217,6 +217,105 @@ def fetch_line_meta(
     return batch.get(line_id)
 
 
+def fetch_origin_couplet_partners(
+    query_norm_text: str,
+    db_path: Path | str = CORPUS_DB_PATH,
+    *,
+    max_poems: int = 6,
+) -> list[dict[str, Any]]:
+    """Lookup canonical same-couplet partner lines (`Channel O` Origin Oracle) in `<0.1ms`.
+
+    Uses `idx_lines_norm_text` (`norm_text`) + `idx_lines_poem_id` (`poem_id, couplet_idx, side`)
+    to retrieve the exact original counterpart line(s) paired with `query_norm_text` in Tang/Song poems.
+    """
+    if not query_norm_text or not Path(db_path).is_file():
+        return []
+
+    partners: list[dict[str, Any]] = []
+    seen_lids: set[int] = set()
+
+    with borrow_connection(db_path) as conn:
+        q_rows = conn.execute(
+            """
+            SELECT line_id, poem_id, couplet_idx, side, length
+            FROM lines
+            WHERE norm_text = ?
+            ORDER BY poem_id ASC
+            LIMIT ?
+            """,
+            (query_norm_text, int(max_poems)),
+        ).fetchall()
+
+        if not q_rows:
+            return []
+
+        for qr in q_rows:
+            pid = int(qr["poem_id"])
+            cidx = int(qr["couplet_idx"] or 0)
+            q_side = int(qr["side"] or 0)
+            q_len = int(qr["length"] or len(query_norm_text))
+            partner_side = 1 - q_side
+
+            p_rows = conn.execute(
+                """
+                SELECT
+                    l.line_id,
+                    l.poem_id,
+                    l.couplet_idx,
+                    l.side,
+                    l.total_lines,
+                    l.length,
+                    COALESCE(l.norm_text, l.text) AS text_trad,
+                    p.dynasty,
+                    p.author,
+                    p.title,
+                    p.volume,
+                    EXISTS(
+                        SELECT 1 FROM line_variants lv WHERE lv.line_id = l.line_id
+                    ) AS has_variant
+                FROM lines l
+                JOIN poems p ON p.poem_id = l.poem_id
+                WHERE l.poem_id = ?
+                  AND l.couplet_idx = ?
+                  AND l.side = ?
+                  AND l.length = ?
+                """,
+                (pid, cidx, partner_side, q_len),
+            ).fetchall()
+
+            for row in p_rows:
+                lid = int(row["line_id"])
+                if lid in seen_lids:
+                    continue
+                seen_lids.add(lid)
+                text_trad = str(row["text_trad"] or "")
+                if not text_trad or text_trad == query_norm_text:
+                    continue
+                author_trad = str(row["author"] or "")
+                title_trad = str(row["title"] or "")
+                partners.append(
+                    {
+                        "line_id": lid,
+                        "poem_id": pid,
+                        "couplet_idx": int(row["couplet_idx"] or 0),
+                        "side": int(row["side"] or 0),
+                        "query_side": q_side,
+                        "total_lines": int(row["total_lines"] or 0),
+                        "length": int(row["length"] or len(text_trad)),
+                        "text_trad": text_trad,
+                        "text_simp": t2s(text_trad),
+                        "dynasty": str(row["dynasty"] or ""),
+                        "author": author_trad,
+                        "author_simp": t2s(author_trad),
+                        "title": title_trad,
+                        "title_simp": t2s(title_trad),
+                        "volume": str(row["volume"] or ""),
+                        "has_variant": bool(row["has_variant"]),
+                    }
+                )
+    return partners
+
+
 def find_same_poem_ids(
     query_norm_text: str,
     candidate_poem_ids: Sequence[int],

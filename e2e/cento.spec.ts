@@ -310,4 +310,70 @@ test.describe('Cento M8 Classical Poetics WebUI — CI Gate ⑥ E2E Suite', () =
 
     expect(pageErrors).toEqual([])
   })
+
+  test('6. Origin couplet reference card, repetition topology gate, and interactive poetic feedback rescan', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = []
+    page.on('pageerror', (err) => pageErrors.push(err.message))
+
+    await page.goto('/')
+    const searchInput = page.getByTestId('search-input')
+
+    // Clean any preexisting feedback on test query
+    await page.request.delete('/api/feedback?query=中巴之東巴東山')
+
+    // A) `高人以饮为忙事` shows Du Mu's original couplet card even with "僅看異篇集句" ON
+    await searchInput.fill('高人以饮为忙事')
+    await page.getByTestId('search-submit-btn').click()
+    const origCard = page.getByTestId('origin-couplet-card')
+    await expect(origCard).toBeVisible()
+    await expect(origCard).toContainText('浮世除詩盡強名')
+    await origCard.getByTestId('inspect-origin-couplet-btn').click()
+    await expect(page.getByTestId('alignment-breakdown')).toContainText('浮')
+
+    // B) `中巴之东巴东山` ranks `負秦況有秦有司` at #1, shows repetition notice, and supports interactive feedback rescan
+    await searchInput.fill('中巴之东巴东山')
+    await page.getByTestId('search-submit-btn').click()
+
+    const cards = page.getByTestId('candidate-card')
+    await expect(cards.first()).toContainText('負秦況有秦有司')
+    await expect(page.getByTestId('topo-summary-banner')).toBeVisible()
+
+    // Public strict-topo toggle alone (`0` user feedback) MUST NOT show the personal feedback banner ([P1-8])
+    await page.getByTestId('toggle-strict-topo-btn').click()
+    await expect(page.getByTestId('toggle-strict-topo-btn')).toContainText('顯示全部候選')
+    await expect(page.getByTestId('feedback-active-bar')).toHaveCount(0)
+    await page.getByTestId('toggle-strict-topo-btn').click()
+    await expect(page.getByTestId('toggle-strict-topo-btn')).toContainText('僅看同格複字句')
+
+    // Endorse #1 as positive benchmark (`佳對`) -> badge `已認佳對` & active feedback banner appear
+    await cards.first().getByTestId('card-feedback-up-btn').click()
+    await expect(page.getByTestId('feedback-active-bar')).toBeVisible()
+    await expect(cards.first().getByTestId('badge-endorsed')).toHaveText('已認佳對')
+
+    // Critique #2 as `未應重字` -> triggers strict topology rescan removing non-repeating candidates
+    if ((await cards.count()) > 1) {
+      await cards.nth(1).getByTestId('card-feedback-down-btn').click()
+      await cards.nth(1).getByTestId('fb-reason-topo_mismatch').click()
+      await expect(page.getByTestId('toggle-strict-topo-btn')).toContainText('顯示全部候選')
+    }
+
+    // Switching query immediately clears stale feedback banner before new stream finishes ([P1-9])
+    await searchInput.fill('高人以飲為忙事')
+    await expect(page.getByTestId('feedback-active-bar')).toHaveCount(0)
+    await expect(page.getByTestId('origin-couplet-card')).toContainText('浮世除詩盡強名', { timeout: 15_000 })
+
+    // Return to `中巴之東巴東山`, verify edit-then-revert recovers active feedback banner ([R2-P1-4]), then reset
+    await searchInput.fill('中巴之東巴東山')
+    await expect(page.getByTestId('feedback-active-bar')).toBeVisible({ timeout: 15_000 })
+    await searchInput.fill('中巴之東巴東山山')
+    await expect(page.getByTestId('feedback-active-bar')).toHaveCount(0)
+    await searchInput.fill('中巴之東巴東山')
+    await expect(page.getByTestId('feedback-active-bar')).toBeVisible({ timeout: 15_000 })
+    await page.getByTestId('reset-feedback-btn').click()
+    await expect(page.getByTestId('feedback-active-bar')).toHaveCount(0)
+
+    expect(pageErrors).toEqual([])
+  })
 })

@@ -21,8 +21,10 @@ from cento.constants import (
     COARSE_UPOS_LABELS_TRAD,
     CONTENT_UPOS_IDS,
     DEFECT_FULL_HEZHANG,
+    DEFECT_TOPO_MISMATCH,
     FUNCTION_CHARS,
     FUNCTION_UPOS_IDS,
+    SAME_POS_EXEMPT_PARTICLES,
     SEM_BIT_ASTRONOMY,
     SEM_BIT_COLOR_LIGHT,
     SEM_BIT_EMOTION_SENSE,
@@ -39,12 +41,14 @@ from cento.constants import (
     TIER_GAMMAS,
     WEIGHTS_JSON_PATH,
 )
+from cento.profile.semantics import detect_prepositional_frame_slots
 from cento.recall.borrow_dict import BorrowDictionary, get_default_borrow_dict
 from cento.recall.buckets import expand_to_macro_domain
 from cento.scoring.defects import (
     LexicalKnowledgeBase,
     _get_static_char_sem_mask,
     analyze_couplet_relations,
+    canonical_topo_pattern,
     evaluate_intra_topology,
     get_default_lexical_kb,
 )
@@ -170,6 +174,8 @@ class _LineView:
     title_simp: str
     has_variant: bool
     ccpoem_cos: float
+    is_same_poem: bool = False
+    is_origin_couplet: bool = False
 
 
 def _to_simp_char_aligned(text_trad: str) -> str:
@@ -230,6 +236,8 @@ def _adapt_line(obj: Any, default_role: str = "down") -> _LineView:
         title_simp=title_simp,
         has_variant=bool(get("has_variant", False)),
         ccpoem_cos=float(get("ccpoem_cos", 0.0)),
+        is_same_poem=bool(get("is_same_poem", False)),
+        is_origin_couplet=bool(get("is_origin_couplet", False)),
     )
 
 
@@ -251,6 +259,9 @@ def compute_rule_structural_scores(
     upos_acc = 0.0
     sem_acc = 0.0
     sem_weight_total = 0.0
+    u_f_mark, u_nom_slots = detect_prepositional_frame_slots(up.text_trad[:L])
+    d_f_mark, d_nom_slots = detect_prepositional_frame_slots(down.text_trad[:L])
+    both_framed = bool(u_nom_slots and d_nom_slots)
 
     for i in range(L):
         u_id = min(11, max(0, up.coarse_upos[i]))
@@ -260,6 +271,8 @@ def compute_rule_structural_scores(
             compat = max(compat, 0.92)
         if topo_positions and i in topo_positions:
             compat = max(compat, 0.88)
+        if both_framed and ((i in u_nom_slots and i in d_nom_slots) or (i in u_f_mark and i in d_f_mark)):
+            compat = max(compat, 0.90)
         upos_acc += pos_w[i] * compat
 
         u_func = u_id in FUNCTION_UPOS_IDS or up.text_trad[i] in FUNCTION_CHARS
@@ -345,11 +358,18 @@ def _build_char_grid(
 
         u_func = u_id in FUNCTION_UPOS_IDS or up.text_trad[i] in FUNCTION_CHARS
         d_func = d_id in FUNCTION_UPOS_IDS or down.text_trad[i] in FUNCTION_CHARS
+        is_non_exempt_same = (
+            up.text_trad[i] == down.text_trad[i]
+            and up.text_trad[i] not in SAME_POS_EXEMPT_PARTICLES
+        )
         sem_inter = (int(up.sem_masks[i]) & int(down.sem_masks[i])) != 0
         if (borrow_hits and i in borrow_hits) or is_wq_pos:
             sem_inter = True
         rel_tag = relation_tags[i] if i < len(relation_tags) else ""
-        sem_match = bool(sem_inter or (u_func and d_func) or rel_tag in ("#", "=", "↔"))
+        sem_match = bool(
+            not is_non_exempt_same
+            and (sem_inter or (u_func and d_func) or rel_tag in ("#", "=", "↔"))
+        )
 
         u_disp_mask = int(up.sem_masks[i])
         d_disp_mask = int(down.sem_masks[i])
@@ -485,17 +505,56 @@ class CoupletScorer:
             up_view, down_view, borrow_hits=borrow_hits, topo_positions=pre_topo_pos
         )
 
-        # Classical 7-char `2-2-2-1` historical toponym & predicate-subtype isomorphism check (§1.2, §2.4):
-        # Corpus taggers over-tag generic descriptive place modifiers (`疊秀山`, `釣魚灣`, `苦竹岡`) as `PROPN`.
-        # When either side carries an explicit historical toponym at `[4:6]` (e.g. `月支`, `灞陵`, `洞庭`),
-        # require genuine dual-side historical toponym parity and coordinate lexical-verb subtype parity.
         u_txt = up_view.text_trad
         d_txt = down_view.text_trad
+        q_role_for_topo: Literal["up", "down", "pair"] = (
+            "down" if candidate_role == "up" else ("up" if candidate_role == "down" else "pair")
+        )
+
+        # Detect 2-char Verb-Object (`對酒`, `開窗`) vs Modifier-Noun (`白雲`, `眾船`, `主人`, `返景`) construct split
+        construct_mismatch = False
+        if L_pair in (5, 7) and not borrow_hits:
+            check_slots = (0,) if L_pair == 5 else (0, 2)
+            for sl in check_slots:
+                if sl + 1 >= L_pair:
+                    continue
+                if pre_topo_pos and (sl in pre_topo_pos or (sl + 1) in pre_topo_pos):
+                    continue
+                u_c0, u_c1 = u_upos[sl], u_upos[sl + 1]
+                d_c0, d_c1 = d_upos[sl], d_upos[sl + 1]
+                if u_c1 in (0, 1) and d_c1 in (0, 1):
+                    u_is_vo = u_c0 in (2, 8) and u_txt[sl] not in "有無"
+                    d_is_vo = d_c0 in (2, 8) and d_txt[sl] not in "有無"
+                    u_is_np = u_c0 in (0, 1, 3, 5)
+                    d_is_np = d_c0 in (0, 1, 3, 5)
+                    if (u_is_vo and d_is_np) or (d_is_vo and u_is_np):
+                        construct_mismatch = True
+
+        # Classical 7-char `2-2-2-1` historical toponym & predicate-subtype isomorphism check (§1.2, §2.4):
         u_hist_prop46 = L_pair == 7 and len(u_txt) >= 7 and u_txt[4:6] in self.borrow_dict.proper_fixes
         d_hist_prop46 = L_pair == 7 and len(d_txt) >= 7 and d_txt[4:6] in self.borrow_dict.proper_fixes
         strict_2221_isomorphic = False
-        subtype_syn_scale = 1.0
-        subtype_sem_scale = 1.0
+        subtype_syn_scale = 0.80 if construct_mismatch else 1.0
+        subtype_sem_scale = 0.85 if construct_mismatch else 1.0
+
+        # Deflate cross-encoder token-identity self-attention inflation on non-exempt same-position collisions (`不 == 不`)
+        non_exempt_same = sum(
+            1 for idx_i in range(L_pair) if u_txt[idx_i] == d_txt[idx_i] and u_txt[idx_i] not in SAME_POS_EXEMPT_PARTICLES
+        )
+        if non_exempt_same > 0:
+            subtype_syn_scale *= 0.86 ** non_exempt_same
+            subtype_sem_scale *= 0.90 ** non_exempt_same
+
+        # Deflate broken repetition conservation when query requires intra-line repetition topology
+        if q_role_for_topo in ("up", "down") and not pre_topo_pos:
+            _, req_grps = canonical_topo_pattern(u_txt[:L_pair] if q_role_for_topo == "up" else d_txt[:L_pair])
+            _, oth_grps = canonical_topo_pattern(d_txt[:L_pair] if q_role_for_topo == "up" else u_txt[:L_pair])
+            if req_grps:
+                req_e = {(a, b) for g in req_grps for ia, a in enumerate(g) for b in g[ia + 1 :]}
+                oth_e = {(a, b) for g in oth_grps for ia, a in enumerate(g) for b in g[ia + 1 :]}
+                if not (req_e & oth_e):
+                    subtype_syn_scale *= 0.76 if len(req_grps) >= 2 else 0.86
+                    subtype_sem_scale *= 0.78 if len(req_grps) >= 2 else 0.88
 
         if (u_hist_prop46 or d_hist_prop46) and not pre_topo_pos and not borrow_hits:
             u_is_vv = u_upos[2:4] == (2, 2)
@@ -515,8 +574,8 @@ class CoupletScorer:
                 closed_mismatch = any(
                     bool(u_sems[k] & closed_mask) != bool(d_sems[k] & closed_mask) for k in (0, 1)
                 )
-                has_nonfunc_repeat = any(
-                    ch not in FUNCTION_CHARS and ch in d_txt for ch in u_txt
+                has_nonfunc_repeat = non_exempt_same > 0 or any(
+                    ch not in SAME_POS_EXEMPT_PARTICLES and ch in d_txt for ch in u_txt
                 )
                 if (
                     head_geo_ok
@@ -553,8 +612,8 @@ class CoupletScorer:
                 s_syn = max(m_syn, rule_syn, 0.96)
                 s_sem = max(m_sem, rule_sem, 0.94)
             elif borrow_hits or pre_topo_pos or has_antonym_anchor:
-                s_syn = max(m_syn, rule_syn)
-                s_sem = max(m_sem, rule_sem)
+                s_syn = max(m_syn, rule_syn) * min(1.0, subtype_syn_scale if non_exempt_same > 0 or construct_mismatch else 1.0)
+                s_sem = max(m_sem, rule_sem) * min(1.0, subtype_sem_scale if non_exempt_same > 0 or construct_mismatch else 1.0)
             else:
                 s_syn = (0.85 * m_syn + 0.15 * rule_syn) * subtype_syn_scale
                 s_sem = (0.85 * m_sem + 0.15 * rule_sem) * subtype_sem_scale
@@ -584,6 +643,8 @@ class CoupletScorer:
             weights=w,
             kb=self.kb,
             allow_wuqing=allow_wuqing,
+            query_role=q_role_for_topo,
+            construct_mismatch=construct_mismatch,
         )
 
         if STYLE_WUQING in rel.styles and rel.wuqing_static_positions:
@@ -645,6 +706,7 @@ class CoupletScorer:
             "defects": rel.defects,
             "defects_trad": defects_trad,
             "is_same_poem": bool(is_same_poem),
+            "is_origin_couplet": bool(cand_view.is_origin_couplet),
             "has_variant": bool(cand_view.has_variant),
             "char_grid": char_grid,
         }
@@ -670,7 +732,11 @@ class CoupletScorer:
             up_v = q_view if q_is_up else c_view
             down_v = c_view if q_is_up else q_view
             r_out = rerank_outputs[idx] if (rerank_outputs is not None and idx < len(rerank_outputs)) else None
-            is_same = bool(q_view.poem_id >= 0 and c_view.poem_id >= 0 and q_view.poem_id == c_view.poem_id)
+            is_same = bool(
+                c_view.is_same_poem
+                or c_view.is_origin_couplet
+                or (q_view.poem_id >= 0 and c_view.poem_id >= 0 and q_view.poem_id == c_view.poem_id)
+            )
 
             scored, _, _ = self._score_oriented_pair(
                 up_view=up_v,
@@ -685,27 +751,34 @@ class CoupletScorer:
             )
             results.append(scored)
 
-        # Sort descending by total_score, sinking `全句合掌` strictly to the bottom tier (§1.2)
-        results.sort(
-            key=lambda item: (
+        def _rank_key(item: Mapping[str, Any]) -> tuple[int, float, int]:
+            return (
                 0 if DEFECT_FULL_HEZHANG in item["defects"] else 1,
-                item["total_score"],
-                -item["line_id"],
-            ),
-            reverse=True,
-        )
+                float(item["total_score"]),
+                -int(item["line_id"]),
+            )
+
+        # Sort descending by total_score, sinking `全句合掌` strictly to the bottom tier (§1.2)
+        results.sort(key=_rank_key, reverse=True)
         # Deduplicate identical non-empty verse texts within the same `is_same_poem` partition
-        # (preserving highest-scoring / earliest-poem entry so duplicate anthology lines never consume multiple Top-10 slots)
+        # (preserving highest-scoring / earliest-poem entry while ensuring Channel O `is_origin_couplet` partners survive!)
         deduped: list[dict[str, Any]] = []
-        seen_texts: set[tuple[str, bool]] = set()
+        seen_texts: dict[tuple[str, bool], int] = {}
+        replaced_origin = False
         for item in results:
             txt = item["text_trad"]
             if txt:
                 key = (txt, bool(item["is_same_poem"]))
-                if key in seen_texts:
+                prev_idx = seen_texts.get(key)
+                if prev_idx is not None:
+                    if item.get("is_origin_couplet") and not deduped[prev_idx].get("is_origin_couplet"):
+                        deduped[prev_idx] = item
+                        replaced_origin = True
                     continue
-                seen_texts.add(key)
+                seen_texts[key] = len(deduped)
             deduped.append(item)
+        if replaced_origin:
+            deduped.sort(key=_rank_key, reverse=True)
         results = deduped
         if top_k > 0 and len(results) > top_k:
             kept = results[:top_k]

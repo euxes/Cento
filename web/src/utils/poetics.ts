@@ -1,6 +1,7 @@
 import type {
   CharGridCell,
   DynastyFilter,
+  FeedbackReason,
   RankedCandidate,
   ScoredCandidate,
   ScriptMode,
@@ -302,6 +303,8 @@ const TAG_TO_TRAD: Record<string, string> = {
   异位重字: '異位重字',
   異位重字: '異位重字',
   偏枯: '偏枯',
+  未应重字: '未應重字',
+  未應重字: '未應重字',
   虚字: '虛字相對',
   虛字: '虛字相對',
 }
@@ -330,9 +333,48 @@ const TAG_TO_SIMP: Record<string, string> = {
   異位重字: '异位重字',
   异位重字: '异位重字',
   偏枯: '偏枯',
+  未應重字: '未应重字',
+  未应重字: '未应重字',
   虛字: '虚字相对',
   虚字: '虚字相对',
 }
+
+export const NEGATIVE_FEEDBACK_OPTIONS: Array<{
+  reason: FeedbackReason
+  labelTrad: string
+  labelSimp: string
+  hintTrad: string
+  hintSimp: string
+}> = [
+  {
+    reason: 'syntax_mismatch',
+    labelTrad: '句式不合',
+    labelSimp: '句式不合',
+    hintTrad: '詞組結構或動賓偏正不對稱，循此避開同類失配句式',
+    hintSimp: '词组结构或动宾偏正不对称，循此避开同类失配句式',
+  },
+  {
+    reason: 'topo_mismatch',
+    labelTrad: '未應重字',
+    labelSimp: '未应重字',
+    hintTrad: '未呼應出句的複字回環或疊字句格，改為嚴守同格複字',
+    hintSimp: '未呼应出句的复字回环或叠字句格，改为严守同格复字',
+  },
+  {
+    reason: 'char_repeat',
+    labelTrad: '重字意重',
+    labelSimp: '重字意重',
+    hintTrad: '上下聯重字犯忌或語意雷同，過濾重字與意重候選',
+    hintSimp: '上下联重字犯忌或语意雷同，过滤重字与意重候选',
+  },
+  {
+    reason: 'meaning_mismatch',
+    labelTrad: '詞意未洽',
+    labelSimp: '词意未洽',
+    hintTrad: '名物詞義或意境不相投合，另尋他類佳句',
+    hintSimp: '名物词义或意境不相投合，另寻他类佳句',
+  },
+]
 
 export function formatPoeticTag(tag: string, script: ScriptMode): string {
   if (script === 'trad') {
@@ -485,6 +527,20 @@ export function humanizeDiagnostic(raw: string, script: ScriptMode): string {
     return uiText(
       `回環巧對：上下聯句內重字位置相應${posHint}，句法回環生姿。`,
       `回环巧对：上下联句内重字位置相应${posHint}，句法回环生姿。`,
+      script
+    )
+  }
+  if (s.includes('未应重字') || s.includes('未應重字')) {
+    if (s.includes('单侧使用叠字') || s.includes('單側使用疊字')) {
+      return uiText(
+        '未應重字：出句並無疊字，而配句單側使用疊字，句格未能相稱。',
+        '未应重字：出句并无叠字，而配句单侧使用叠字，句格未能相称。',
+        script
+      )
+    }
+    return uiText(
+      '未應重字：一聯含句內複字回環之格，對句未能以同位複字相呼應。',
+      '未应重字：一联含句内复字回环之格，对句未能以同位复字相呼应。',
       script
     )
   }
@@ -787,6 +843,13 @@ export function rerankCandidatesInMemory(
       live_anti_term: antiTerm,
     }
   }
-  out.sort((a, b) => b.live_score - a.live_score || a.line_id - b.line_id)
+  out.sort((a, b) => {
+    const aHz = a.defects.includes('全句合掌') ? 1 : 0
+    const bHz = b.defects.includes('全句合掌') ? 1 : 0
+    if (aHz !== bHz) return aHz - bHz
+    const aRankScore = a.live_score + (a.feedback_verdict === 'up' ? 0.06 : 0)
+    const bRankScore = b.live_score + (b.feedback_verdict === 'up' ? 0.06 : 0)
+    return bRankScore - aRankScore || a.line_id - b.line_id
+  })
   return out
 }

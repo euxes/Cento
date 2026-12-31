@@ -6,6 +6,13 @@ export type MobilePane = 'controls' | 'feed' | 'workbench'
 export type BucketId = '5_P' | '5_Z' | '7_P' | '7_Z'
 export type TierId = 'T0' | 'T1' | 'T2' | 'T3'
 export type DynastyFilter = 'all' | '唐' | '宋'
+export type FeedbackVerdict = 'up' | 'down' | 'clear'
+export type FeedbackReason =
+  | 'good_match'
+  | 'topo_mismatch'
+  | 'syntax_mismatch'
+  | 'char_repeat'
+  | 'meaning_mismatch'
 
 export interface ErrorResponse {
   error: string
@@ -121,6 +128,8 @@ export interface ScoredCandidate {
   defects: string[]
   defects_trad?: string[]
   is_same_poem: boolean
+  is_origin_couplet?: boolean
+  feedback_verdict?: 'up' | 'down' | null
   has_variant: boolean
   char_grid: CharGridCell[]
 }
@@ -155,12 +164,46 @@ export interface WeightsConfig {
   }
 }
 
+export interface TopoSummary {
+  has_query_topo: boolean
+  intra_topo_id: number
+  exact_bucket_count: number
+  qualified_count: number
+  strict_topo_active: boolean
+  note_trad: string
+  note_simp: string
+}
+
+export interface FeedbackSummaryItem {
+  line_id: number
+  text_trad: string
+  text_simp?: string
+  reason: FeedbackReason | string
+  reason_label_trad: string
+  reason_label_simp: string
+}
+
+export interface FeedbackSummary {
+  active: boolean
+  positive_count: number
+  negative_count: number
+  strict_topo: boolean
+  strict_no_repeat: boolean
+  positive_line_ids: number[]
+  excluded_line_ids: number[]
+  positive_items: FeedbackSummaryItem[]
+  dismissed_items: FeedbackSummaryItem[]
+}
+
 export interface RerankEvent {
   degraded: boolean
   degrade_reason: string | null
   latency_ms: number
   weights: WeightsConfig
   candidates: ScoredCandidate[]
+  origin_couplets?: ScoredCandidate[]
+  topo_summary?: TopoSummary | null
+  feedback_summary?: FeedbackSummary
 }
 
 export interface ExplainResponse extends ScoredCandidate {

@@ -336,10 +336,14 @@ class _StubRecallBatch:
 
 
 class _StubRetriever:
+    def __init__(self) -> None:
+        self.last_feedback_spec: dict[str, Any] | None = None
+
     def bucket_counts(self) -> dict[str, int]:
         return {"5_P": 2, "5_Z": 2, "7_P": 7, "7_Z": 6}
 
-    def retrieve(self, q_prof: Any) -> _StubRecallBatch:
+    def retrieve(self, q_prof: Any, feedback_spec: dict[str, Any] | None = None) -> _StubRecallBatch:
+        self.last_feedback_spec = feedback_spec
         bucket = q_prof.target_bucket
         if bucket == "7_P":
             cands = [
@@ -360,10 +364,16 @@ class _StubRetriever:
             cands = [
                 _StubRecallCand(11, 5, 9.0, 0.60, ["A"], (1, 2, 1, 1, 2), (0, 0, 0, 0, 2), (1, 1, 2, 2, 2)),
             ]
+        if feedback_spec:
+            excl = set(feedback_spec.get("exclude_line_ids") or ())
+            if excl:
+                cands = [c for c in cands if c.line_id not in excl]
+            if feedback_spec.get("strict_topo") and getattr(q_prof, "intra_topo_id", 0) != 0:
+                cands = [c for c in cands if c.intra_topo_id != 0]
         return _StubRecallBatch(
             target_bucket=bucket,
             latency_ms=1.2,
-            channel_counts={"A": len(cands), "B": 0, "C": 1},
+            channel_counts={"A": len(cands), "B": 0, "C": 1 if cands else 0},
             candidates=cands,
         )
 
@@ -546,6 +556,7 @@ def sample_dist(tmp_path: Path) -> Path:
 def test_engine(sample_db: Path) -> CentoEngine:
     return CentoEngine(
         db_path=sample_db,
+        feedback_db_path=sample_db.parent / "feedback.sqlite",
         profiler=_StubProfiler(),
         retriever=_StubRetriever(),
         reranker=_StubReranker(),
@@ -1078,12 +1089,164 @@ async def test_ping_tail_slot_orientation_role_flip_and_hezhang_sinking(
     assert ev_flip[0][1]["target_bucket"] == "5_Z"
 
     # 3) Query triggering `全句合掌` on highest-structure candidate (line_id=8) -> strictly sinks to last!
+    #    Meanwhile `Channel O` Origin Oracle guarantees canonical partner `此地空餘黃鶴樓` (line_id=1) is recalled!
     r_hz = await client.post("/api/search", json={"query": "昔人已乘黃鶴去"})
-    cands_hz = _parse_sse_body(await r_hz.get_data())[2][1]["candidates"]
-    assert len(cands_hz) == 3
+    rr_hz = _parse_sse_body(await r_hz.get_data())[2][1]
+    cands_hz = rr_hz["candidates"]
+    assert len(cands_hz) == 4
+    assert any(c["text_trad"] == "此地空餘黃鶴樓" and c.get("is_origin_couplet") is True for c in cands_hz)
+    assert any(c["text_trad"] == "此地空餘黃鶴樓" for c in rr_hz.get("origin_couplets", []))
     assert cands_hz[-1]["line_id"] == 8
     assert DEFECT_FULL_HEZHANG in cands_hz[-1]["defects"]
     assert all(DEFECT_FULL_HEZHANG not in c["defects"] for c in cands_hz[:-1])
+
+
+@pytest.mark.asyncio
+async def test_feedback_api_lifecycle_rescan_and_validation_errors(
+    test_engine: CentoEngine,
+    sample_dist: Path,
+) -> None:
+    app = create_app(engine=test_engine, dist_dir=sample_dist, warmup_on_start=False)
+    client = app.test_client()
+
+    # 1) Negative validation branches (zero swallowed errors)
+    r_bad_json = await client.post("/api/feedback", data="not-json", headers={"Content-Type": "text/plain"})
+    assert r_bad_json.status_code == 400
+
+    for bad_payload in (
+        {"query": "天馬來出月支窟", "candidate_line_id": -1, "candidate_trad": "春風飲餞灞陵原", "verdict": "up"},
+        {"query": "天馬來出月支窟", "candidate_line_id": "abc", "candidate_trad": "春風飲餞灞陵原", "verdict": "up"},
+        {"query": "天馬來出月支窟", "candidate_line_id": 8, "candidate_trad": "春風飲餞灞陵原", "verdict": "invalid"},
+        {"query": "天馬來出月支窟", "candidate_line_id": 8, "candidate_trad": "春風飲餞灞陵原", "verdict": ["up"]},
+        {"query": "天馬來出月支窟", "candidate_line_id": 8, "candidate_trad": "非七言句", "verdict": "down"},
+        {"query": "天馬來出月支窟", "candidate_line_id": 8, "candidate_trad": "春風飲餞，灞陵原", "verdict": "down"},
+        {"query": "天馬來出月支窟", "candidate_line_id": 8, "candidate_trad": 12345, "verdict": "down"},
+        {"query": "天馬來出月支窟", "candidate_line_id": 8, "candidate_trad": "春風飲餞灞陵原", "verdict": "down", "reason": "unknown_tag"},
+        {"query": "天馬來出月支窟", "candidate_line_id": 8, "candidate_trad": "春風飲餞灞陵原", "verdict": "down", "reason": 999},
+        {"query": "天馬來出月支窟", "candidate_line_id": 8, "candidate_trad": "潭影空人心", "verdict": "down", "reason": "syntax_mismatch"},
+        {"query": "天馬來出月支窟", "flip_role": "bad", "candidate_line_id": 8, "candidate_trad": "春風飲餞灞陵原", "verdict": "up"},
+    ):
+        r_err = await client.post("/api/feedback", json=bad_payload)
+        assert r_err.status_code == 400, f"Expected 400 for {bad_payload}, got {r_err.status_code}"
+
+    r_del_missing = await client.delete("/api/feedback")
+    assert r_del_missing.status_code == 400
+
+    r_bad_strict = await client.post("/api/search", json={"query": "天馬來出月支窟", "strict_topo": "nope"})
+    assert r_bad_strict.status_code == 400
+
+    # 2) Positive benchmark (`verdict='up'`) -> stored in isolated `feedback.sqlite` and reflected in `/api/search`
+    r_up = await client.post(
+        "/api/feedback",
+        json={
+            "query": "天马来出月支窟",
+            "candidate_line_id": 8,
+            "candidate_trad": "春風飲餞灞陵原",
+            "verdict": "up",
+        },
+    )
+    assert r_up.status_code == 200
+    b_up = await r_up.get_json()
+    assert b_up["action"] == "recorded"
+    assert b_up["feedback_summary"]["positive_count"] == 1
+
+    r_get = await client.get("/api/feedback", query_string={"query": "天馬來出月支窟"})
+    assert r_get.status_code == 200
+    b_get = await r_get.get_json()
+    assert len(b_get["items"]) == 1
+    assert b_get["global_stats"]["positive"] == 1
+
+    r_search_up = await client.post("/api/search", json={"query": "天馬來出月支窟"})
+    rr_up = _parse_sse_body(await r_search_up.get_data())[2][1]
+    assert rr_up["feedback_summary"]["active"] is True
+    c8 = next(c for c in rr_up["candidates"] if c["line_id"] == 8)
+    assert c8["feedback_verdict"] == "up"
+
+    # 3) Negative critique (`verdict='down'`) -> excludes dismissed line_id on subsequent rescan
+    r_down = await client.post(
+        "/api/feedback",
+        json={
+            "query": "天馬來出月支窟",
+            "candidate_line_id": 7,
+            "candidate_trad": "心有靈犀一點通",
+            "verdict": "down",
+            "reason": "syntax_mismatch",
+        },
+    )
+    assert r_down.status_code == 200
+    r_search_dn = await client.post("/api/search", json={"query": "天馬來出月支窟"})
+    rr_dn = _parse_sse_body(await r_search_dn.get_data())[2][1]
+    assert all(c["line_id"] != 7 for c in rr_dn["candidates"])
+    assert test_engine._retriever.last_feedback_spec is not None
+    assert 7 in test_engine._retriever.last_feedback_spec["exclude_line_ids"]
+    dm7 = next(d for d in rr_dn["feedback_summary"]["dismissed_items"] if d["line_id"] == 7)
+    assert dm7["text_simp"] == "心有灵犀一点通"
+
+    # 4) Undo single item (`verdict='clear'`) & full query reset (`DELETE /api/feedback`)
+    r_undo = await client.post(
+        "/api/feedback",
+        json={
+            "query": "天馬來出月支窟",
+            "candidate_line_id": 7,
+            "verdict": "clear",
+        },
+    )
+    assert r_undo.status_code == 200
+    assert (await r_undo.get_json())["feedback_summary"]["negative_count"] == 0
+
+    r_reset = await client.delete("/api/feedback", query_string={"query": "天馬來出月支窟"})
+    assert r_reset.status_code == 200
+    assert (await r_reset.get_json())["feedback_summary"]["active"] is False
+
+    # 5) [P1-8] Public `strict_topo=True` WITHOUT user feedback keeps `feedback_summary.active == False`
+    #    while passing `strict_topo` to retriever and isolating `search_cache` keys cleanly!
+    r_st_off = await client.post("/api/search", json={"query": "中巴之東巴東山", "strict_topo": False})
+    rr_st_off = _parse_sse_body(await r_st_off.get_data())[2][1]
+    assert rr_st_off["feedback_summary"]["active"] is False
+
+    hits_before = test_engine.search_cache.stats()["hits"]
+    r_st_on1 = await client.post("/api/search", json={"query": "中巴之東巴東山", "strict_topo": True})
+    rr_st_on1 = _parse_sse_body(await r_st_on1.get_data())[2][1]
+    assert rr_st_on1["feedback_summary"]["active"] is False
+    assert rr_st_on1["feedback_summary"]["strict_topo"] is True
+    assert test_engine._retriever.last_feedback_spec is not None
+    assert test_engine._retriever.last_feedback_spec["strict_topo"] is True
+    assert len(rr_st_on1["candidates"]) < len(rr_st_off["candidates"])  # non-topo line_id=13 filtered out!
+
+    r_st_on2 = await client.post("/api/search", json={"query": "中巴之東巴東山", "strict_topo": True})
+    rr_st_on2 = _parse_sse_body(await r_st_on2.get_data())[2][1]
+    assert test_engine.search_cache.stats()["hits"] == hits_before + 1
+    assert len(rr_st_on2["candidates"]) == len(rr_st_on1["candidates"])
+
+    # 6) [R2-P1-1] Cross-handle WAL writes & file unlink/recreate MUST invalidate `_known_queries` cache!
+    from cento.server.feedback import FeedbackStore
+
+    ext_store = FeedbackStore(test_engine.feedback_store.db_path)
+    ext_store.record_feedback(
+        query_trad="中巴之東巴東山",
+        query_role="down",
+        candidate_line_id=6,
+        candidate_trad="身無彩鳳雙飛翼",
+        verdict="up",
+    )
+    assert len(test_engine.feedback_store.list_query_feedback("中巴之東巴東山", "down")) == 1
+    assert len(test_engine.feedback_store.list_query_feedback("中巴之東巴東山")) == 1
+
+    # Unlink & recreate DB at identical path via external handle -> existing handle sees fresh records
+    for suffix in ("", "-wal", "-shm"):
+        Path(f"{test_engine.feedback_store.db_path}{suffix}").unlink(missing_ok=True)
+    recreated = FeedbackStore(test_engine.feedback_store.db_path)
+    recreated.record_feedback(
+        query_trad="昔人已乘黃鶴去",
+        query_role="up",
+        candidate_line_id=8,
+        candidate_trad="春風飲餞灞陵原",
+        verdict="down",
+        reason="syntax_mismatch",
+    )
+    assert test_engine.feedback_store.list_query_feedback("中巴之東巴東山", "down") == []
+    assert len(test_engine.feedback_store.list_query_feedback("昔人已乘黃鶴去", "up")) == 1
+    test_engine.feedback_store.clear_query_feedback("昔人已乘黃鶴去")
 
 
 # ---------------------------------------------------------------------------
@@ -1175,6 +1338,43 @@ async def test_real_fullstack_engine_anchors_when_available() -> None:
         target_card = next(c for c in cross_poem[:10] if c["text_trad"] == "春風飲餞灞陵原")
         assert target_card["tier"] == "T3"
         assert target_card["defects"] == []
+
+        # Regression A: `中巴之东巴东山` -> `負秦況有秦有司` MUST rank #1, non-repeating lines carry `未应重字`,
+        # and non-parallel quatrain opening line `江水開闢流其間` (0.087) is excluded from `origin_couplets`!
+        r_zb = await client.post("/api/search", json={"query": "中巴之东巴东山"})
+        rr_zb = _parse_sse_body(await r_zb.get_data())[2][1]
+        assert rr_zb["topo_summary"]["has_query_topo"] is True
+        assert rr_zb["origin_couplets"] == []
+        cross_zb = [c for c in rr_zb["candidates"] if not c["is_same_poem"]]
+        assert cross_zb[0]["text_trad"] == "負秦況有秦有司", f"Expected 負秦況有秦有司 at #1, got {[c['text_trad'] for c in cross_zb[:5]]}"
+        assert cross_zb[0]["intra_topo_valid"] is True and cross_zb[0]["defects"] == []
+        for non_topo in [c for c in cross_zb if not c["intra_topo_valid"]]:
+            assert "未应重字" in non_topo["defects"]
+            assert STYLE_GONGDUI not in non_topo["styles"]
+
+        # Regression B: `高人以饮为忙事` <-> `浮世除诗尽强名` bidirectional `origin_couplets` 100% present!
+        r_gm1 = await client.post("/api/search", json={"query": "高人以饮为忙事"})
+        rr_gm1 = _parse_sse_body(await r_gm1.get_data())[2][1]
+        assert any(c["text_trad"] == "浮世除詩盡強名" for c in rr_gm1["origin_couplets"])
+        assert any(c["text_trad"] == "浮世除詩盡強名" and c["is_same_poem"] for c in rr_gm1["candidates"])
+
+        r_gm2 = await client.post("/api/search", json={"query": "浮世除诗尽强名"})
+        rr_gm2 = _parse_sse_body(await r_gm2.get_data())[2][1]
+        assert any(c["text_trad"] == "高人以飲為忙事" for c in rr_gm2["origin_couplets"])
+        assert any(c["text_trad"] == "高人以飲為忙事" and c["is_same_poem"] for c in rr_gm2["candidates"])
+
+        # Regression C: `对酒当歌歌不成` -> Origin `行樂及時時已晚` recalled; `不 == 不` collisions penalized (not clean #1!)
+        r_dj = await client.post("/api/search", json={"query": "对酒当歌歌不成"})
+        rr_dj = _parse_sse_body(await r_dj.get_data())[2][1]
+        assert any(c["text_trad"] == "行樂及時時已晚" for c in rr_dj["origin_couplets"])
+        cross_dj = [c for c in rr_dj["candidates"] if not c["is_same_poem"]]
+        assert cross_dj[0]["text_trad"][5] != "不", f"Top-1 collided on 不==不: {cross_dj[0]['text_trad']}"
+        assert cross_dj[0]["defects"] == []
+
+        # Regression D ([P1-1]): `急管韻朱絃` preserves canonical `絃` and hits `Channel O` partner `清歌凝白雪`
+        r_jg = await client.post("/api/search", json={"query": "急管韻朱絃"})
+        rr_jg = _parse_sse_body(await r_jg.get_data())[2][1]
+        assert any(c["text_trad"] == "清歌凝白雪" for c in rr_jg["origin_couplets"])
     finally:
         eng.close()
         close_connections(CORPUS_DB_PATH)

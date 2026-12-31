@@ -40,6 +40,7 @@ class CandidateComponents:
     p_hezhang: float = 0.0
     has_rule_hezhang: bool = False
     is_borderline_suspect: bool = False
+    topo_scale: float = 1.0
 
 
 @dataclass(slots=True, frozen=True)
@@ -70,7 +71,7 @@ def score_components(comp: CandidateComponents, params: Mapping[str, Any]) -> fl
         "T3": float(params.get("gamma_T3", 0.65)),
     }
     gamma = float(gammas.get(comp.tier, TIER_GAMMAS.get(comp.tier, 0.65)))
-    topo_bonus = beta_topo if comp.intra_topo_valid else 0.0
+    topo_bonus = (beta_topo * float(comp.topo_scale)) if comp.intra_topo_valid else 0.0
 
     delta = float(comp.delta_base)
     if comp.has_rule_hezhang or (comp.p_hezhang >= tau_h and not comp.is_borderline_suspect):
@@ -148,6 +149,7 @@ def _parse_component_dict(d: Mapping[str, Any]) -> CandidateComponents:
         p_hezhang=float(d.get("p_hezhang", 0.0)),
         has_rule_hezhang=bool(d.get("has_rule_hezhang", False)),
         is_borderline_suspect=bool(d.get("is_borderline_suspect", False)),
+        topo_scale=float(d.get("topo_scale", 1.0)),
     )
 
 

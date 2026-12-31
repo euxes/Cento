@@ -154,7 +154,7 @@ def create_app(
     @app.after_request
     async def _attach_cors_headers(resp: Response) -> Response:
         resp.headers.setdefault("Access-Control-Allow-Origin", "*")
-        resp.headers.setdefault("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        resp.headers.setdefault("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
         resp.headers.setdefault("Access-Control-Allow-Headers", "Content-Type, Accept")
         resp.headers.setdefault("Access-Control-Expose-Headers", "X-Cento-Degraded")
         return resp
@@ -183,12 +183,20 @@ def create_app(
 
         raw_query = payload.get("query")
         flip_role = payload.get("flip_role", False)
+        strict_topo = payload.get("strict_topo", False)
         if not isinstance(flip_role, bool):
             return _json_error(
                 "invalid_type",
                 "欄位 flip_role 必須為布爾值",
                 400,
                 {"field": "flip_role"},
+            )
+        if not isinstance(strict_topo, bool):
+            return _json_error(
+                "invalid_type",
+                "欄位 strict_topo 必須為布爾值",
+                400,
+                {"field": "strict_topo"},
             )
 
         # Synchronous validation BEFORE starting 200 SSE stream so bad input yields clean HTTP 400
@@ -200,6 +208,7 @@ def create_app(
             async for event_name, event_payload in eng.stream_search(
                 clean_query,
                 flip_role=flip_role,
+                strict_topo=strict_topo,
             ):
                 yield _format_sse_frame(event_name, event_payload)
 
@@ -278,6 +287,77 @@ def create_app(
         eng = _get_engine()
         payload = await asyncio.to_thread(eng.get_weights_payload)
         return jsonify(payload)
+
+    @app.get("/api/feedback")
+    async def api_get_feedback() -> Response:
+        raw_query = request.args.get("query")
+        eng = _get_engine()
+        if raw_query is None or not raw_query.strip():
+            stats = await asyncio.to_thread(eng.feedback_store.global_stats)
+            return jsonify({"global_stats": stats})
+        flip_role = request.args.get("flip_role", "false").lower() in ("1", "true", "yes")
+        data = await asyncio.to_thread(
+            eng.get_query_feedback_sync,
+            raw_query,
+            flip_role=flip_role,
+        )
+        return jsonify(data)
+
+    @app.post("/api/feedback")
+    async def api_post_feedback() -> Response:
+        payload = await request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return _json_error(
+                "invalid_json",
+                "請求體必須為合法 JSON 對象",
+                400,
+            )
+        flip_role = payload.get("flip_role", False)
+        if not isinstance(flip_role, bool):
+            return _json_error(
+                "invalid_type",
+                "欄位 flip_role 必須為布爾值",
+                400,
+                {"field": "flip_role"},
+            )
+        eng = _get_engine()
+        result = await asyncio.to_thread(
+            eng.record_feedback_sync,
+            raw_query=payload.get("query"),
+            flip_role=flip_role,
+            candidate_line_id=payload.get("candidate_line_id"),
+            candidate_trad=payload.get("candidate_trad"),
+            verdict=payload.get("verdict"),
+            reason=payload.get("reason"),
+            note=payload.get("note", ""),
+        )
+        return jsonify(result)
+
+    @app.delete("/api/feedback")
+    async def api_delete_feedback() -> Response:
+        raw_query = request.args.get("query")
+        if raw_query is None:
+            payload = await request.get_json(silent=True)
+            if isinstance(payload, dict):
+                raw_query = payload.get("query")
+        if raw_query is None:
+            return _json_error(
+                "missing_parameter",
+                "重置評聯反饋需提供 query 參數",
+                400,
+                {"missing": ["query"]},
+            )
+        flip_arg = request.args.get("flip_role")
+        flip_val: bool | None = None
+        if flip_arg is not None:
+            flip_val = flip_arg.lower() in ("1", "true", "yes")
+        eng = _get_engine()
+        result = await asyncio.to_thread(
+            eng.clear_query_feedback_sync,
+            raw_query,
+            flip_role=flip_val,
+        )
+        return jsonify(result)
 
     @app.get("/healthz")
     async def healthz() -> Response:

@@ -27,6 +27,8 @@ import onnxruntime as ort
 from cento.constants import (
     CLASSICAL_NEG_CHARS,
     EXTERNAL_DATA_DIR,
+    FRAME_PRED_TAILS,
+    FRAME_PREP_HEADS,
     FUNCTION_CHARS,
     FUNCTION_UPOS_IDS,
     MODELS_DIR,
@@ -160,9 +162,18 @@ def strip_bi_prefix(fine_label: str) -> tuple[str, str]:
 
 
 def fine_tag_to_coarse_id(fine_label: str) -> int:
-    """Map one of the 83 fine UPOS labels to the 12 coarse UPOS IDs (`0..11`)."""
+    """Map one of the 83 fine UPOS labels to the 12 coarse UPOS IDs (`0..11`).
+
+    In `lzh_kyoto`, adnominal/attributive adjectives (`白雲`, `高人`, `眾船`, `忙事`, `落木`)
+    carry `VERB|...VerbForm=Part` (without `Polarity=Neg`), whereas dynamic/causative verbal
+    predicates (`對酒`, `持杯`, `潭影空人心`) are plain `VERB` or predicative `VERB|Degree=Pos`.
+    Mapping non-negative `VerbForm=Part` to `3` (`ADJ`) cleanly separates modifier-noun phrases
+    (`ADJ+NOUN`) from verb-object phrases (`VERB+NOUN`).
+    """
     _, base = strip_bi_prefix(fine_label)
     upos_head = base.split("|", 1)[0]
+    if upos_head == "VERB" and "VerbForm=Part" in base and "Polarity=Neg" not in base:
+        return 3
     return UD_TO_COARSE_UPOS.get(upos_head, 11)
 
 
@@ -198,15 +209,17 @@ def derive_poetic_spans_and_rhythm(
         # Pure function particles (`之`, `而`, `乎`, `者`, `也`) stay atomic
         if ca in (8, 9, 10) or cb in (9, 10) or text[a] in "之而乎者也哉焉矣" or text[a + 1] in "之而乎者也哉焉矣":
             return False
-        # Nominal / numeral / proper-noun compound (e.g. 山光, 天馬, 春風, 兩個, 一行)
-        if ca in (0, 1, 5) and cb in (0, 1, 5):
+        # Nominal / numeral / proper-noun / attributive-adjective + noun compound (e.g. 山光, 天馬, 白雲, 高人, 兩個)
+        if ca in (0, 1, 3, 5) and cb in (0, 1, 5):
             return True
-        # Stative/participial modifier + Noun (e.g. 白日, 孤舟, 彩鳳)
+        # Stative/participial modifier + Noun
         if ca == 2 and cb in (0, 1) and ("Degree=" in fa or "VerbForm=Part" in fa):
+            return True
+        # 2-char Verb-Object disyllabic cadence at metrical 2-char slots (e.g. 對酒-當歌, 行樂-及時, 持杯-收水, 烹葵)
+        if ca == 2 and cb in (0, 1) and text[a] not in "有無為爲是":
             return True
         # Parallel or adverb+verb 2-char predicate (e.g. 來出, 飲餞, 雙飛, 即從, 便下)
         if ca in (2, 3, 4, 7) and cb in (2, 3):
-            # Exclude Neg-verb + Noun/Verb if first char is subject pronoun
             return True
         return False
 
@@ -215,15 +228,19 @@ def derive_poetic_spans_and_rhythm(
         if _is_locked(a) or _is_locked(a + 1) or _is_locked(a + 2):
             return
         c0, c1, c2 = coarse_ids[a], coarse_ids[a + 1], coarse_ids[a + 2]
-        # 1-2 Verb/Preposition + 2-char Nominal Object (e.g. 悅-鳥性, 空-人心, 鳴-翠柳, 穿-巫峽)
-        if c0 in (2, 7, 8, 9) and c1 in (0, 1, 5) and c2 in (0, 1):
+        # 1-2 Verb/Preposition + 2-char Nominal/Modified Object (e.g. 悅-鳥性, 空-人心, 鳴-翠柳, 穿-巫峽, 入-深林)
+        if c0 in (2, 7, 8, 9) and c1 in (0, 1, 3, 5) and c2 in (0, 1):
             merge_right[a + 1] = True
             return
         if c0 in (2, 7, 8) and c1 == 2 and c2 in (0, 1) and ("Degree=" in fine_tags[a + 1] or "VerbForm=Part" in fine_tags[a + 1]):
             merge_right[a + 1] = True
             return
+        # 1-2 Noun/Pronoun Subject + Neg/Adv + Verb Predicate in tail-3 (e.g. 歌-不成, 時-已晚, 水-不去, 月-無說)
+        if c0 in (0, 1, 6) and (c1 in (4, 7) or text[a + 1] in "不無未莫已旋欲豈可自轉更") and c2 in (2, 3):
+            merge_right[a + 1] = True
+            return
         # 2-1 Nominal Subject/Modifier + Monosyllabic Predicate/Head (e.g. 山河-在, 草木-深, 雙飛-翼, 一點-通)
-        if (c0 in (0, 1, 5) and c1 in (0, 1, 5)) or (c0 in (4, 5) and c1 == 2 and c2 in (0, 1)):
+        if (c0 in (0, 1, 3, 5) and c1 in (0, 1, 5)) or (c0 in (4, 5) and c1 == 2 and c2 in (0, 1)):
             if text[a] not in "之而乎者也" and text[a + 1] not in "之而乎者也":
                 merge_right[a] = True
                 return
@@ -255,6 +272,38 @@ def derive_poetic_spans_and_rhythm(
     return tuple(spans), rhythm_str, rhythm_id
 
 
+def detect_prepositional_frame_slots(norm_text: str) -> tuple[set[int], set[int]]:
+    """Identify classical prepositional frame markers & nominalized inner object slots.
+
+    Examples:
+      - `高人以飲為忙事` (`pos 2='以'`, `pos 4='為'`) -> frame_markers={2, 4}, nominalized_slots={3} (`飲`)
+      - `浮世除詩盡強名` (`pos 2='除'`, `pos 4='盡'`) -> frame_markers={2}, nominalized_slots={3} (`詩`)
+      - `一水護田將綠繞` (`pos 4='將'`, `pos 6` verb)  -> frame_markers={4}, nominalized_slots={5} (`綠`)
+    """
+    L = len(norm_text)
+    frame_markers: set[int] = set()
+    nominalized_slots: set[int] = set()
+    if L == 7:
+        if norm_text[2] in FRAME_PREP_HEADS and norm_text[4] in FRAME_PRED_TAILS:
+            frame_markers.add(2)
+            if norm_text[4] in ("為", "爲", "作"):
+                frame_markers.add(4)
+            nominalized_slots.add(3)
+        if norm_text[4] in ("將", "把", "以") and norm_text[5] not in FUNCTION_CHARS:
+            frame_markers.add(4)
+            nominalized_slots.add(5)
+    elif L == 5:
+        if norm_text[0] in FRAME_PREP_HEADS and norm_text[2] in FRAME_PRED_TAILS:
+            frame_markers.add(0)
+            if norm_text[2] in ("為", "爲", "作"):
+                frame_markers.add(2)
+            nominalized_slots.add(1)
+        elif norm_text[1] in FRAME_PREP_HEADS and norm_text[3] in FRAME_PRED_TAILS:
+            frame_markers.add(1)
+            nominalized_slots.add(2)
+    return frame_markers, nominalized_slots
+
+
 def decode_upos_sequence(text: str, pred_label_ids: list[int] | np.ndarray, id2label: dict[int, str]) -> UposTagResult:
     """Convert raw token label IDs into `UposTagResult`."""
     fine_tags: list[str] = []
@@ -266,7 +315,7 @@ def decode_upos_sequence(text: str, pred_label_ids: list[int] | np.ndarray, id2l
     for pos, ch in enumerate(text):
         lbl = id2label[int(pred_label_ids[pos])]
         _, base = strip_bi_prefix(lbl)
-        c_id = UD_TO_COARSE_UPOS.get(base.split("|", 1)[0], 11)
+        c_id = fine_tag_to_coarse_id(lbl)
         fine_tags.append(lbl)
         base_tags.append(base)
         coarse_ids.append(c_id)
@@ -275,6 +324,10 @@ def decode_upos_sequence(text: str, pred_label_ids: list[int] | np.ndarray, id2l
             func_mask |= 1 << pos
         if "Polarity=Neg" in base or ch in CLASSICAL_NEG_CHARS:
             has_neg = True
+
+    frame_markers, _ = detect_prepositional_frame_slots(text)
+    for fp in frame_markers:
+        func_mask |= 1 << fp
 
     spans, rhythm_str, rhythm_id = derive_poetic_spans_and_rhythm(text, fine_tags, coarse_ids)
     return UposTagResult(
@@ -355,8 +408,8 @@ class ClassicalUposTagger:
         if not path.is_file():
             raise FileNotFoundError(f"Missing UD Classical Chinese test file: {path}")
 
-        sentences: list[list[tuple[str, str]]] = []
-        cur: list[tuple[str, str]] = []
+        sentences: list[list[tuple[str, str, str]]] = []
+        cur: list[tuple[str, str, str]] = []
         for raw in path.read_text(encoding="utf-8").splitlines():
             if not raw.strip():
                 if cur:
@@ -366,22 +419,26 @@ class ClassicalUposTagger:
             if raw.startswith("#"):
                 continue
             parts = raw.split("\t")
-            if len(parts) >= 4 and parts[0].isdigit():
-                cur.append((parts[1], parts[3]))
+            if len(parts) >= 6 and parts[0].isdigit():
+                cur.append((parts[1], parts[3], parts[5]))
         if cur:
             sentences.append(cur)
 
-        def _score_subset(sents: list[list[tuple[str, str]]]) -> tuple[int, float, float]:
+        def _score_subset(sents: list[list[tuple[str, str, str]]]) -> tuple[int, float, float]:
             tot = 0
             coarse_ok = 0
             func_ok = 0
             for sent in sents:
                 chars: list[str] = []
                 gold_ids: list[int] = []
-                for form, upos in sent:
+                for form, upos, feats in sent:
                     if upos == "PUNCT":
                         continue
-                    g_id = UD_TO_COARSE_UPOS.get(upos, 11)
+                    g_id = (
+                        3
+                        if (upos == "VERB" and "VerbForm=Part" in feats and "Polarity=Neg" not in feats)
+                        else UD_TO_COARSE_UPOS.get(upos, 11)
+                    )
                     for ch in form:
                         chars.append(ch)
                         gold_ids.append(g_id)
@@ -407,7 +464,7 @@ class ClassicalUposTagger:
 
         sents_5_7 = [
             s for s in sentences
-            if len("".join(f for f, u in s if u != "PUNCT")) in (5, 7)
+            if len("".join(f for f, u, _ft in s if u != "PUNCT")) in (5, 7)
         ]
 
         all_n, all_coarse, all_func = _score_subset(sentences)

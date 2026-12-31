@@ -1,6 +1,9 @@
 import type {
   ErrorResponse,
   ExplainResponse,
+  FeedbackReason,
+  FeedbackSummary,
+  FeedbackVerdict,
   HealthzResponse,
   LineDetailResponse,
   ProfileEvent,
@@ -82,7 +85,8 @@ export async function streamSearch(
   query: string,
   flipRole: boolean,
   callbacks: SearchStreamCallbacks,
-  signal: AbortSignal
+  signal: AbortSignal,
+  strictTopo: boolean = false
 ): Promise<void> {
   const res = await fetch('/api/search', {
     method: 'POST',
@@ -90,7 +94,7 @@ export async function streamSearch(
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
     },
-    body: JSON.stringify({ query, flip_role: flipRole }),
+    body: JSON.stringify({ query, flip_role: flipRole, strict_topo: strictTopo }),
     signal,
   })
 
@@ -200,4 +204,44 @@ export async function fetchStats(signal?: AbortSignal): Promise<HealthzResponse>
     throw await parseApiError(res)
   }
   return (await res.json()) as HealthzResponse
+}
+
+export async function submitFeedback(payload: {
+  query: string
+  flip_role: boolean
+  candidate_line_id: number
+  candidate_trad: string
+  verdict: FeedbackVerdict
+  reason?: FeedbackReason
+}): Promise<{ action: string; feedback_summary: FeedbackSummary }> {
+  const res = await fetch('/api/feedback', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify(payload),
+  })
+  if (!res.ok) {
+    throw await parseApiError(res)
+  }
+  return (await res.json()) as { action: string; feedback_summary: FeedbackSummary }
+}
+
+export async function resetQueryFeedback(
+  query: string,
+  flipRole: boolean
+): Promise<{ deleted: number; feedback_summary: FeedbackSummary }> {
+  const params = new URLSearchParams({
+    query,
+    flip_role: flipRole ? 'true' : 'false',
+  })
+  const res = await fetch(`/api/feedback?${params.toString()}`, {
+    method: 'DELETE',
+    headers: { Accept: 'application/json' },
+  })
+  if (!res.ok) {
+    throw await parseApiError(res)
+  }
+  return (await res.json()) as { deleted: number; feedback_summary: FeedbackSummary }
 }

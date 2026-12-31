@@ -243,7 +243,7 @@ class CharGridCellDict(TypedDict):
     relation_label_simp: str
 
 
-class ScoredCandidateDict(TypedDict):
+class ScoredCandidateDict(TypedDict, total=False):
     line_id: int
     poem_id: int
     candidate_role: Literal["up", "down", "pair"]
@@ -272,16 +272,31 @@ class ScoredCandidateDict(TypedDict):
     defects: list[str]
     defects_trad: list[str]
     is_same_poem: bool
+    is_origin_couplet: bool
+    feedback_verdict: Literal["up", "down"] | None
     has_variant: bool
     char_grid: list[CharGridCellDict]
 
 
-class RerankEventDict(TypedDict):
+class TopoSummaryDict(TypedDict):
+    has_query_topo: bool
+    intra_topo_id: int
+    exact_bucket_count: int
+    qualified_count: int
+    strict_topo_active: bool
+    note_trad: str
+    note_simp: str
+
+
+class RerankEventDict(TypedDict, total=False):
     degraded: bool
     degrade_reason: str | None
     latency_ms: float
     weights: dict[str, Any]
     candidates: list[ScoredCandidateDict]
+    origin_couplets: list[ScoredCandidateDict]
+    topo_summary: TopoSummaryDict | None
+    feedback_summary: dict[str, Any]
 
 
 class ExplainResponseDict(ScoredCandidateDict):

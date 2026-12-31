@@ -462,6 +462,287 @@ def test_optuna_constrained_pairwise_calibration(tmp_path: Path) -> None:
         calibrate_weights(assertions[:20], hard_anchor_check=lambda _p: False, n_trials=5)
 
 
+def test_offline_feedback_tuner_pipeline(tmp_path: Path) -> None:
+    from cento.constants import MODELS_DIR
+    from cento.scoring.feedback_tuner import run_feedback_tuning
+    from cento.server.feedback import FeedbackStore
+
+    if not (MODELS_DIR / "upos_int8.onnx").is_file():
+        pytest.skip("upos_int8.onnx not yet built")
+
+    fb_db = tmp_path / "feedback.sqlite"
+    hn_out = tmp_path / "hard_negatives.json"
+    w_out = tmp_path / "weights_tuned.json"
+
+    # 1) Empty feedback DB -> clean no_actionable_pairs report (never crashes or swallows)
+    empty_rep = run_feedback_tuning(
+        feedback_db_path=fb_db,
+        hard_negatives_out=hn_out,
+        n_trials=10,
+    )
+    assert empty_rep["status"] == "no_actionable_pairs"
+    assert empty_rep["feedback_pairs"] == 0
+
+    # 2) Record positive benchmark (`負秦況有秦有司`) > negative non-repeating (`衡陽以西大酉麓`) on `中巴之東巴東山`
+    store = FeedbackStore(fb_db)
+    store.record_feedback(
+        query_trad="中巴之東巴東山",
+        query_role="down",
+        candidate_line_id=1542133,
+        candidate_trad="負秦況有秦有司",
+        verdict="up",
+        reason="good_match",
+    )
+    store.record_feedback(
+        query_trad="中巴之東巴東山",
+        query_role="down",
+        candidate_line_id=99901,
+        candidate_trad="衡陽以西大酉麓",
+        verdict="down",
+        reason="topo_mismatch",
+    )
+
+    rep = run_feedback_tuning(
+        feedback_db_path=fb_db,
+        base_pairs_path=tmp_path / "nonexistent_base.json",
+        output_weights_path=w_out,
+        hard_negatives_out=hn_out,
+        n_trials=25,
+        apply_weights=True,
+    )
+    assert rep["status"] == "calibrated"
+    assert rep["feedback_pairs"] == 1
+    assert rep["feedback_concordance"] == 1.0
+    assert w_out.is_file()
+    assert hn_out.is_file()
+    hn_data = json.loads(hn_out.read_text("utf-8"))
+    assert len(hn_data) == 1
+    assert hn_data[0]["positives"] == ["負秦況有秦有司"]
+    assert hn_data[0]["hard_negatives"][0]["text_trad"] == "衡陽以西大酉麓"
+
+    # 3) High-structure `char_repeat` negative critique (`不==不` local collision, NOT Full Hezhang)
+    #    MUST map to `"defect_sink"` (never `<1%` `"hezhang_sink"` hard gate that crashes Optuna!)
+    from cento.scoring.feedback_tuner import build_feedback_calibration_assertions
+
+    store.record_feedback(
+        query_trad="對酒當歌歌不成",
+        query_role="down",
+        candidate_line_id=278610,
+        candidate_trad="行樂及時時已晚",
+        verdict="up",
+        reason="good_match",
+    )
+    store.record_feedback(
+        query_trad="對酒當歌歌不成",
+        query_role="down",
+        candidate_line_id=88802,
+        candidate_trad="眾船遏水水不去",
+        verdict="down",
+        reason="char_repeat",
+    )
+    built_assertions, _ = build_feedback_calibration_assertions(feedback_db_path=fb_db)
+    zb_pair = next(a for a in built_assertions if a.better.intra_topo_valid and a.better.topo_scale > 1.5)
+    assert zb_pair.better.topo_scale == pytest.approx(1.75)
+    dj_pair = next(a for a in built_assertions if a.category == "defect_sink")
+    assert dj_pair.category == "defect_sink"
+
+    rep2 = run_feedback_tuning(
+        feedback_db_path=fb_db,
+        base_pairs_path=tmp_path / "nonexistent_base.json",
+        output_weights_path=w_out,
+        hard_negatives_out=hn_out,
+        n_trials=25,
+        apply_weights=True,
+    )
+    assert rep2["status"] == "calibrated"
+    assert rep2["feedback_pairs"] == 2
+
+
+def test_round1_review_poetics_dedup_and_scanner_regressions() -> None:
+    """True falsification regressions for Round-1 review P1-1, P1-3, P1-4, P1-5, and P1-7."""
+    import numpy as np
+
+    from cento.constants import DEFECT_CROSS_POS_REPEAT, DEFECT_SAME_POS_REPEAT
+    from cento.profile.rhyme import normalize_query_to_trad
+    from cento.profile.upos import decode_upos_sequence
+    from cento.recall.borrow_dict import BorrowExpansion
+    from cento.recall.buckets import BUCKET_RECORD_DTYPE, BucketScanner, pack_char_sig
+
+    # [P1-1] Single-source-of-truth orthographic normalization preserves corpus `絃/鷄/脣/岩` & shared classical chars
+    for canonical_line in (
+        "急管韻朱絃",
+        "喔喔晨鷄鳴",
+        "朱脣一點桃花殷",
+        "萬壑千岩鎖翠煙",
+        "斗酒十千恣歡謔",
+        "采菊東籬下",
+    ):
+        norm_txt, _ = normalize_query_to_trad(canonical_line)
+        assert norm_txt == canonical_line
+
+    # [R2-P1-3] Mixed-script lines containing Simplified-only `发/历/复/尽` MUST convert cleanly to Traditional!
+    for mixed_in, expected_trad in (
+        ("朝发白帝彩雲間", "朝發白帝彩雲間"),
+        ("黃鶴一去不复返", "黃鶴一去不復返"),
+        ("孤帆遠影碧空尽", "孤帆遠影碧空盡"),
+        ("山中無历日", "山中無歷日"),
+        ("萬壑千岩锁翠煙", "萬壑千岩鎖翠煙"),
+    ):
+        assert normalize_query_to_trad(mixed_in)[0] == expected_trad
+
+    # [P1-4a] Online `decode_upos_sequence` merges prepositional frame markers into `func_mask` identically to offline batch
+    u_frame1 = decode_upos_sequence("浮世除詩盡強名", [0] * 7, {0: "VERB"})
+    assert (u_frame1.func_mask & (1 << 2)) != 0  # `除` @ pos 2 marked functional
+    u_frame2 = decode_upos_sequence("高人以飲為忙事", [0] * 7, {0: "VERB"})
+    assert (u_frame2.func_mask & (1 << 2)) != 0 and (u_frame2.func_mask & (1 << 4)) != 0
+    u_frame3 = decode_upos_sequence("一水護田將綠繞", [0] * 7, {0: "VERB"})
+    assert (u_frame3.func_mask & (1 << 4)) != 0  # `將` @ pos 4 marked functional
+
+    scorer = CoupletScorer()
+
+    # [P1-3a] Non-exempt `不 == 不` collision NEVER receives `relation_tag == "虚字"` or `sem_match == True`
+    up_bu = {
+        "text_trad": "黃鶴一去不復返",
+        "tone_bits": (1, 2, 2, 2, 2, 2, 2),
+        "coarse_upos": (0, 0, 5, 2, 4, 4, 2),
+        "sem_masks": (16, 16, 1024, 32768, 0, 32768, 32768),
+        "func_mask": 1 << 4,
+        "has_neg_polarity": True,
+    }
+    dn_bu = {
+        "text_trad": "白雲千載不悠悠",
+        "tone_bits": (2, 1, 1, 2, 2, 1, 1),
+        "coarse_upos": (3, 0, 5, 0, 4, 3, 3),
+        "sem_masks": (2048, 1, 1024, 4, 0, 16384, 16384),
+        "func_mask": 1 << 4,
+        "has_neg_polarity": True,
+    }
+    exp_bu = scorer.explain_pair(up_bu, dn_bu)
+    assert DEFECT_SAME_POS_REPEAT in exp_bu["defects"]
+    assert exp_bu["char_grid"][4]["relation_tag"] == ""
+    assert exp_bu["char_grid"][4]["sem_match"] is False
+
+    # [P1-3b] `strict_2221_isomorphic` MUST NOT bypass `0.86 ** non_exempt_same` deflation when `不 == 不` collides
+    up_2221 = {
+        "text_trad": "春風不度玉門關",
+        "tone_bits": (1, 1, 2, 2, 2, 1, 2),
+        "coarse_upos": (0, 0, 4, 2, 1, 1, 0),
+        "sem_masks": (4, 1, 0, 32768, 2, 2, 2),
+        "func_mask": 1 << 2,
+    }
+    dn_2221 = {
+        "text_trad": "秋月不照灞陵原",
+        "tone_bits": (1, 2, 2, 2, 2, 1, 1),
+        "coarse_upos": (0, 0, 4, 2, 1, 1, 0),
+        "sem_masks": (4, 1, 0, 32768, 2, 2, 2),
+        "func_mask": 1 << 2,
+    }
+    exp_2221 = scorer.explain_pair(up_2221, dn_2221, rerank_out={"s_syn": 0.90, "s_sem": 0.90})
+    assert DEFECT_SAME_POS_REPEAT in exp_2221["defects"]
+    assert exp_2221["s_syn"] < 0.85  # deflated from 0.90 rather than boosted to 0.96!
+
+    # [P1-4b] Chiasmic loop exemption only exempts swapped loop slots, catching cross-repeats in remaining chars!
+    chiasm_clean = scorer.explain_pair(
+        {"text_trad": "年年歲歲花相似", "tone_bits": (1, 1, 2, 2, 1, 1, 2), "coarse_upos": (0, 0, 0, 0, 0, 4, 2), "sem_masks": (4, 4, 4, 4, 8, 0, 32768)},
+        {"text_trad": "歲歲年年人不同", "tone_bits": (2, 2, 1, 1, 1, 2, 1), "coarse_upos": (0, 0, 0, 0, 0, 4, 3), "sem_masks": (4, 4, 4, 4, 256, 0, 32768)},
+    )
+    assert DEFECT_CROSS_POS_REPEAT not in chiasm_clean["defects"]
+
+    chiasm_tail_dup = scorer.explain_pair(
+        {"text_trad": "年年歲歲花相似", "tone_bits": (1, 1, 2, 2, 1, 1, 2), "coarse_upos": (0, 0, 0, 0, 0, 4, 2), "sem_masks": (4, 4, 4, 4, 8, 0, 32768)},
+        {"text_trad": "歲歲年年似花人", "tone_bits": (2, 2, 1, 1, 2, 1, 1), "coarse_upos": (0, 0, 0, 0, 2, 0, 0), "sem_masks": (4, 4, 4, 4, 32768, 8, 256)},
+    )
+    assert DEFECT_CROSS_POS_REPEAT in chiasm_tail_dup["defects"]
+    assert any("花" in d and "似" in d for d in chiasm_tail_dup["diagnostics"])
+
+    # [P1-5] Identical verse text in cross-poem anthology NEVER swallows `Channel O` `is_origin_couplet` partner
+    q_stub = {
+        "line_id": 100,
+        "poem_id": -1,
+        "norm_text": "急管韻朱絃",
+        "inferred_role": "down",
+        "tone_bits": (2, 2, 2, 1, 1),
+        "coarse_upos": (3, 0, 2, 3, 0),
+        "sem_masks": (32768, 64, 16384, 2048, 64),
+    }
+    dup_cross = {
+        "line_id": 10,
+        "poem_id": 5,
+        "text_trad": "清歌凝白雪",
+        "tone_bits": (1, 1, 1, 2, 2),
+        "coarse_upos": (3, 0, 2, 3, 0),
+        "sem_masks": (2048, 512, 32768, 2048, 1),
+        "is_same_poem": False,
+        "is_origin_couplet": False,
+    }
+    dup_same_non_orig = {**dup_cross, "line_id": 50, "poem_id": 99, "is_same_poem": True, "is_origin_couplet": False}
+    mid_other = {**dup_cross, "line_id": 60, "poem_id": 77, "text_trad": "幽鳥語晴煙", "is_same_poem": False}
+    orig_partner = {**dup_cross, "line_id": 200, "poem_id": 99, "is_same_poem": True, "is_origin_couplet": True}
+    ranked_dedup = scorer.score_candidates(
+        q_stub,
+        [dup_cross, dup_same_non_orig, mid_other, orig_partner],
+        rerank_outputs=[
+            {"s_syn": 0.92, "s_sem": 0.90},
+            {"s_syn": 0.96, "s_sem": 0.95},
+            {"s_syn": 0.90, "s_sem": 0.88},
+            {"s_syn": 0.78, "s_sem": 0.76},
+        ],
+        top_k=10,
+    )
+    survived_lids = {r["line_id"] for r in ranked_dedup}
+    assert 10 in survived_lids  # cross-poem partition survives
+    assert 200 in survived_lids  # Channel O origin partner survives over line_id=50!
+    # [R2-P1-2] In-place replacement of lower-scoring origin partner MUST re-sort monotonically!
+    non_hz_scores = [r["total_score"] for r in ranked_dedup]
+    assert non_hz_scores == sorted(non_hz_scores, reverse=True)
+
+    # [P1-7] `BucketScanner` O(K log N) binary search exclusion + Channel B strict_topo/exclusion mask + hashed q_topo>=162
+    n_rows = 4200
+    recs = np.zeros(n_rows, dtype=BUCKET_RECORD_DTYPE)
+    recs["line_id"] = np.arange(1000, 1000 + n_rows, dtype=np.int32)
+    recs["poem_id"] = np.arange(n_rows, dtype=np.int32)
+    base_sig = [pack_char_sig(2 if i == 6 else 1, 0, 0) for i in range(7)]
+    recs["char_sig"] = np.tile(np.array(base_sig, dtype=np.uint8), (n_rows, 1))
+    recs["sem_masks"] = np.tile(np.array([1, 1, 2, 2, 4, 4, 8], dtype=np.uint16), (n_rows, 1))
+    recs["intra_topo_id"] = 0
+    # Inject only 3 topology-matching lines (bpos 50, 1500, 3800), of which bpos 1500 (line_id=2500) will be user-excluded
+    recs["intra_topo_id"][50] = 16
+    recs["intra_topo_id"][1500] = 16
+    recs["intra_topo_id"][3800] = 16
+    # Give bpos 900 (non-topo) and bpos 1500 (excluded) a huge borrow semantic hit on bit 1024 to test Channel B resurrection!
+    recs["sem_masks"][900, 0] = 1024
+    recs["sem_masks"][1500, 0] = 1024
+    recs["sem_masks"][3800, 0] = 1024
+
+    scanner = BucketScanner("7_Z", recs, num_workers=2)
+    try:
+        borrow_exp = BorrowExpansion(
+            positions=(0,),
+            alt_upos={0: 5},
+            alt_sem_masks={0: 1024},
+            reason="test_borrow",
+        )
+        for q_topo_test in (16, 200):  # 16 = standard table ID; 200 = hashed 3-group ID (>= 162)
+            (ia, sa), (ib, sb) = scanner.scan_dual_transform(
+                tone_bits=(2, 2, 1, 1, 2, 2, 1),
+                coarse_upos=(0, 0, 0, 0, 0, 0, 0),
+                sem_masks=(1, 1, 2, 2, 4, 4, 8),
+                func_mask=0,
+                rhythm_id=7,
+                intra_topo_id=q_topo_test,
+                inferred_role="down",
+                top_k_a=20,
+                borrows=[borrow_exp],
+                top_k_b=20,
+                feedback_spec={"strict_topo": True, "exclude_line_ids": {2500}},
+            )
+            recalled_bpos = set(ia.tolist()) | set(ib.tolist())
+            assert recalled_bpos == {50, 3800}, f"q_topo={q_topo_test} leaked masked rows: {recalled_bpos}"
+            assert all(x > 0 for x in sa.tolist()) and all(x > 0 for x in sb.tolist())
+    finally:
+        scanner.close()
+
+
 def test_real_line_profiler_appendix_a_wuqing_and_flow_regressions() -> None:
     """Integration regression test with the real ONNX `LineProfiler` (verifying #30 & #31 fixes)."""
     from cento.constants import MODELS_DIR
