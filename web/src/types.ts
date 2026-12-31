@@ -215,8 +215,15 @@ export interface ExplainResponse extends ScoredCandidate {
   down_profile: ProfileEvent
   tail_tone_valid: boolean
   tail_diagnostic: string | null
+  roles_reversed?: boolean
   diagnostics: string[]
   score_breakdown: Record<string, number>
+}
+
+export interface SearchHistoryItem {
+  raw: string
+  normTrad: string
+  normSimp: string
 }
 
 export interface PoemLineItem {

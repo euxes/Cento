@@ -508,6 +508,88 @@ button {
   background: var(--accent-soft);
 }
 
+/* Persistent Recent Search History Strip */
+.search-history-bar {
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-subtle);
+}
+
+.search-history-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+}
+
+.search-history-title {
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: var(--text-secondary);
+  letter-spacing: 0.02em;
+}
+
+.history-clear-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.73rem;
+  padding: 1px 5px;
+  border-radius: var(--radius-sm);
+  transition: color 140ms ease, background-color 140ms ease;
+}
+
+.history-clear-btn:hover {
+  color: var(--seal-red);
+  background: var(--seal-red-soft);
+}
+
+.history-pill-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.history-pill-chip {
+  display: inline-flex;
+  align-items: center;
+  background: var(--bg-quote);
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.history-pill-chip:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.history-pill-main {
+  border: none;
+  background: transparent;
+  padding: 2px 5px 2px 9px;
+  font-family: var(--font-serif);
+  font-size: 0.8rem;
+  color: var(--text-primary);
+  line-height: 1.4;
+}
+
+.history-pill-remove {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+  line-height: 1;
+  padding: 2px 7px 2px 2px;
+  border-radius: 0 999px 999px 0;
+  transition: color 140ms ease;
+}
+
+.history-pill-remove:hover {
+  color: var(--seal-red);
+}
+
 /* Live Query Profile Bar */
 .profile-header-row {
   display: flex;
@@ -1335,6 +1417,106 @@ button {
   font-size: 0.82rem;
   color: var(--text-secondary);
   line-height: 1.6;
+}
+
+/* Free Couplet Evaluator Re-Evaluation Feedback & Reversed-Role Swap Callout */
+.explain-result-panel {
+  transition: opacity 150ms ease, border-color 220ms ease, box-shadow 220ms ease;
+}
+
+.explain-result-panel.is-evaluating {
+  opacity: 0.74;
+}
+
+.explain-result-panel.explain-pulse-a {
+  animation: explain-refresh-pulse-a 650ms ease-out;
+}
+
+.explain-result-panel.explain-pulse-b {
+  animation: explain-refresh-pulse-b 650ms ease-out;
+}
+
+@keyframes explain-refresh-pulse-a {
+  0% {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow-selected);
+  }
+  100% {
+    border-color: var(--border-subtle);
+    box-shadow: var(--shadow-card);
+  }
+}
+
+@keyframes explain-refresh-pulse-b {
+  0% {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow-selected);
+  }
+  100% {
+    border-color: var(--border-subtle);
+    box-shadow: var(--shadow-card);
+  }
+}
+
+.explain-refreshed-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 0.74rem;
+  font-weight: 700;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--tone-match-bg);
+  color: var(--tone-match-fg);
+  border: 1px solid var(--tone-match-border);
+  white-space: nowrap;
+}
+
+.reversed-role-callout {
+  margin-bottom: 10px;
+  padding: 9px 11px;
+  border-radius: var(--radius-md);
+  background: var(--badge-suspect-bg);
+  border: 1px solid var(--badge-suspect-border);
+  border-left: 3px solid var(--seal-red);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.reversed-role-body {
+  flex: 1 1 210px;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 0.8rem;
+  line-height: 1.55;
+  color: var(--text-primary);
+}
+
+.swap-reeval-btn {
+  background: var(--accent);
+  color: var(--text-on-accent);
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  padding: 5px 11px;
+  font-size: 0.79rem;
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 140ms ease;
+}
+
+.swap-reeval-btn:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.swap-reeval-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 /* Mobile Bottom Switcher */

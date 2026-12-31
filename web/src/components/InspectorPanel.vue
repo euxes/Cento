@@ -195,6 +195,7 @@ function formatVariantSource(src: string): string {
           <button
             type="button"
             class="secondary-btn"
+            data-testid="send-to-explain-btn"
             @click="
               emit(
                 'sendToExplain',

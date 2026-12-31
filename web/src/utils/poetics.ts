@@ -5,6 +5,7 @@ import type {
   RankedCandidate,
   ScoredCandidate,
   ScriptMode,
+  SearchHistoryItem,
   TierId,
   WeightsConfig,
 } from '../types'
@@ -120,17 +121,71 @@ export function uiText(trad: string, simp: string, script: ScriptMode): string {
 }
 
 /**
- * Format raw composite score (~0.05..1.08) onto an intuitive 0..100 point scale
+ * Format bounded composite score (0..1.0) onto an intuitive 0..100.0 point scale
  * while internal sorting preserves exact unrounded floats.
  */
 export function formatScorePoints(rawScore: number): string {
   if (!Number.isFinite(rawScore) || rawScore <= 0) return '0.0'
-  // Smoothly compress scores above 0.96 so additive bonuses stay <= 100.0 without clipping rank cues
-  const scaled =
-    rawScore <= 0.96
-      ? rawScore * 100
-      : 96 + (Math.min(1.12, rawScore) - 0.96) * 25
-  return Math.min(100, Math.max(0, scaled)).toFixed(1)
+  return Math.min(100, Math.max(0, rawScore * 100)).toFixed(1)
+}
+
+export const SEARCH_HISTORY_STORAGE_KEY = 'cento_search_history_v1'
+export const MAX_SEARCH_HISTORY = 12
+
+export function loadSearchHistoryFromStorage(): SearchHistoryItem[] {
+  try {
+    const raw = localStorage.getItem(SEARCH_HISTORY_STORAGE_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw) as unknown
+    if (!Array.isArray(parsed)) return []
+    const seen = new Set<string>()
+    const out: SearchHistoryItem[] = []
+    for (const item of parsed) {
+      if (
+        item &&
+        typeof item === 'object' &&
+        typeof (item as SearchHistoryItem).raw === 'string' &&
+        typeof (item as SearchHistoryItem).normTrad === 'string' &&
+        typeof (item as SearchHistoryItem).normSimp === 'string'
+      ) {
+        const normTrad = (item as SearchHistoryItem).normTrad.trim()
+        const normSimp = (item as SearchHistoryItem).normSimp.trim()
+        const rawText = (item as SearchHistoryItem).raw.trim()
+        if (!normTrad || !normSimp || seen.has(normTrad)) continue
+        seen.add(normTrad)
+        out.push({ raw: rawText || normTrad, normTrad, normSimp })
+        if (out.length >= MAX_SEARCH_HISTORY) break
+      }
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
+export function saveSearchHistoryToStorage(items: SearchHistoryItem[]): void {
+  try {
+    localStorage.setItem(
+      SEARCH_HISTORY_STORAGE_KEY,
+      JSON.stringify(items.slice(0, MAX_SEARCH_HISTORY))
+    )
+  } catch {
+    // Ignore storage quota or private-browsing errors cleanly
+  }
+}
+
+export function upsertSearchHistoryItem(
+  list: SearchHistoryItem[],
+  entry: SearchHistoryItem
+): SearchHistoryItem[] {
+  const normTrad = entry.normTrad.trim()
+  const normSimp = entry.normSimp.trim()
+  const raw = entry.raw.trim() || normTrad
+  if (!normTrad || !normSimp) return list
+  const filtered = list.filter(
+    (it) => it.normTrad !== normTrad && it.normSimp !== normSimp
+  )
+  return [{ raw, normTrad, normSimp }, ...filtered].slice(0, MAX_SEARCH_HISTORY)
 }
 
 const DIGIT_CN: Record<string, string> = {
@@ -558,6 +613,13 @@ export function humanizeDiagnostic(raw: string, script: ScriptMode): string {
       script
     )
   }
+  if (s.includes('句尾虛實') || s.includes('句尾虚实')) {
+    return uiText(
+      '句尾虛實失稱：一聯以語助虛字收煞，對句卻以實詞作結，句末氣韻未能相稱。',
+      '句尾虚实失称：一联以语助虚字收煞，对句却以实词作结，句末气韵未能相称。',
+      script
+    )
+  }
   if (s.includes('偏枯')) {
     return uiText(
       '對仗偏枯：專名、數目或虛實輕重未能兩相勻稱。',
@@ -579,10 +641,10 @@ export function humanizeDiagnostic(raw: string, script: ScriptMode): string {
       script
     )
   }
-  if (s.includes('上下颠倒') || s.includes('上联末字为平')) {
+  if (/反置|互換|互换|颠倒|顛倒|上联末字为平|上聯末字為平/.test(s)) {
     return uiText(
-      '上下倒置：出句末字為平、對句末字為仄，宜交換上下聯以合「上仄下平」。',
-      '上下倒置：出句末字为平、对句末字为仄，宜交换上下联以合“上仄下平”。',
+      '上下聯平仄倒置：當前上聯末字為平聲、下聯末字為仄聲，宜互換上下聯以合「上仄下平」。',
+      '上下联平仄倒置：当前上联末字为平声、下联末字为仄声，宜互换上下联以合“上仄下平”。',
       script
     )
   }
@@ -805,7 +867,7 @@ export function computeFormulaTerms(
   const toneFactor = Math.pow(c.tier_gamma, wt)
   const defectFactor = Math.max(0.05, 1 - wd * c.delta_sum)
   const antiTerm = wb * c.bonus_anti
-  const score = sStruct * toneFactor * defectFactor + antiTerm
+  const score = Math.min(1.0, sStruct * toneFactor * defectFactor + antiTerm)
   return {
     synTerm,
     semTerm,
@@ -833,7 +895,7 @@ export function rerankCandidatesInMemory(
     const toneFactor = Math.pow(c.tier_gamma, wt)
     const defectFactor = Math.max(0.05, 1 - wd * c.delta_sum)
     const antiTerm = wb * c.bonus_anti
-    const score = sStruct * toneFactor * defectFactor + antiTerm
+    const score = Math.min(1.0, sStruct * toneFactor * defectFactor + antiTerm)
     out[i] = {
       ...c,
       live_score: score,
