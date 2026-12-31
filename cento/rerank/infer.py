@@ -63,6 +63,7 @@ class OnnxReranker:
         sess_options.inter_op_num_threads = 1
         sess_options.enable_cpu_mem_arena = False
         sess_options.enable_mem_pattern = False
+        sess_options.add_session_config_entry("session.intra_op.allow_spinning", "0")
         sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
         self.session = ort.InferenceSession(

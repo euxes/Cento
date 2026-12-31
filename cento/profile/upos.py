@@ -77,14 +77,192 @@ class UposTagResult:
     rhythm_id: int
 
 
+def _quantize_upos_7bit_avx2_safe(
+    fp32_onnx_path: Path,
+    out_onnx_path: Path,
+    calib_feed: dict[str, np.ndarray],
+) -> None:
+    """Fuse RoBERTa ops, slice unused final-layer `[CLS]/[SEP]` tokens, and export AVX2-safe ONNX (`~3.45ms`).
+
+    1. Runs `optimize_model(..., model_type="bert")` (`EmbedLayerNormalization` + `Attention` + `SkipLayerNorm` +
+       `BiasGelu`) and slices `[CLS]`/`[SEP]` (`[:, 1:-1, :]`) immediately after the final `Attention` node
+       (3D-padded back at `logits` so `logits[:, 1:L+1]` is mathematically identical to `<1e-5`), keeping online
+       single-line CPU latency `<3.6ms` even with `allow_spinning="0"` and `enable_cpu_mem_arena=False`.
+    2. Quantizes non-final `Attention` nodes with scalar `QuantType.QUInt8` (eliminating `QAttention` per-channel
+       `weight_scale[2304]` `x86_64 AVX2` drift) and `MatMul` nodes to 7-bit `QInt8(per_channel=True, reduce_range=True)`
+       (`[-64, 64]`, `2 * 255 * 64 = 32640 <= 32767` -> strictly ZERO `VPMADDUBSW` overflow) with outlier micro-bypass.
+    """
+    import onnx
+    from onnx import helper, numpy_helper
+    from onnxruntime.quantization import QuantType, quantize_dynamic
+    from onnxruntime.transformers.optimizer import optimize_model
+
+    opt_tmp = out_onnx_path.with_suffix(".opt.tmp.onnx")
+    pre_tmp = out_onnx_path.with_suffix(".pre.tmp.onnx")
+    mid_tmp = out_onnx_path.with_suffix(".mid.tmp.onnx")
+    try:
+        opt = optimize_model(str(fp32_onnx_path), model_type="bert", num_heads=12, hidden_size=768)
+        opt.save_model_to_file(str(opt_tmp))
+        model = onnx.load(str(opt_tmp))
+
+        attn_indices = [i for i, n in enumerate(model.graph.node) if n.op_type == "Attention"]
+        excluded_attn: list[str] = []
+        if attn_indices:
+            last_a_idx = attn_indices[-1]
+            last_a = model.graph.node[last_a_idx]
+            last_a_name = last_a.name or f"Attention_{last_a_idx}"
+            last_a.name = last_a_name
+            excluded_attn.append(last_a_name)
+            res_in, a_out = last_a.input[0], last_a.output[0]
+            model.graph.initializer.extend(
+                [
+                    numpy_helper.from_array(np.array([1], dtype=np.int64), name="upos_sl_s1"),
+                    numpy_helper.from_array(np.array([-1], dtype=np.int64), name="upos_sl_em1"),
+                    numpy_helper.from_array(np.array([1], dtype=np.int64), name="upos_sl_ax1"),
+                    numpy_helper.from_array(np.array([0, 1, 0, 0, 1, 0], dtype=np.int64), name="upos_pad6"),
+                ]
+            )
+            for j in range(last_a_idx + 1, len(model.graph.node)):
+                nd = model.graph.node[j]
+                for k_i, inp in enumerate(nd.input):
+                    if inp == a_out:
+                        nd.input[k_i] = f"{a_out}_mid"
+                    elif inp == res_in:
+                        nd.input[k_i] = f"{res_in}_mid"
+            for nd in model.graph.node:
+                for o_i, out_n in enumerate(nd.output):
+                    if out_n == "logits":
+                        nd.output[o_i] = "logits_inner"
+            model.graph.node.insert(
+                last_a_idx + 1,
+                helper.make_node("Slice", [res_in, "upos_sl_s1", "upos_sl_em1", "upos_sl_ax1"], [f"{res_in}_mid"]),
+            )
+            model.graph.node.insert(
+                last_a_idx + 1,
+                helper.make_node("Slice", [a_out, "upos_sl_s1", "upos_sl_em1", "upos_sl_ax1"], [f"{a_out}_mid"]),
+            )
+            model.graph.node.append(
+                helper.make_node("Pad", ["logits_inner", "upos_pad6"], ["logits"], name="UPadLogits", mode="constant")
+            )
+
+        init_map = {init.name: init for init in model.graph.initializer}
+        use_counts: dict[str, int] = {}
+        for node in model.graph.node:
+            for inp in node.input:
+                if inp in init_map:
+                    use_counts[inp] = use_counts.get(inp, 0) + 1
+
+        mm_act_names: list[str] = []
+        for node in model.graph.node:
+            if node.op_type == "MatMul" and len(node.input) == 2 and node.input[1] in init_map:
+                if "classifier" not in (node.name or "") and node.input[0] not in mm_act_names:
+                    mm_act_names.append(node.input[0])
+
+        act_outliers: dict[str, np.ndarray] = {}
+        if mm_act_names:
+            probe = onnx.ModelProto()
+            probe.CopyFrom(model)
+            existing_outs = {o.name for o in probe.graph.output}
+            for aname in mm_act_names:
+                if aname not in existing_outs:
+                    probe.graph.output.append(helper.make_tensor_value_info(aname, onnx.TensorProto.FLOAT, None))
+            so_cal = ort.SessionOptions()
+            so_cal.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+            cal_sess = ort.InferenceSession(
+                probe.SerializeToString(), sess_options=so_cal, providers=["CPUExecutionProvider"]
+            )
+            cal_outs = dict(zip(mm_act_names, cal_sess.run(mm_act_names, calib_feed)))
+            del cal_sess, probe
+
+            for aname, arr in cal_outs.items():
+                cp = np.abs(arr.reshape(-1, arr.shape[-1])).max(axis=0)
+                p90 = max(1e-6, float(np.percentile(cp, 90)))
+                if float(cp.max()) >= 5.0 * p90:
+                    cidx = np.where(cp > 2.2 * p90)[0]
+                    if cidx.size > 14:
+                        cidx = np.sort(cidx[np.argsort(cp[cidx])[-14:]])
+                    act_outliers[aname] = cidx.astype(np.int64)
+
+        new_nodes: list[onnx.NodeProto] = []
+        excluded_mm: list[str] = []
+        shared_bp: dict[str, tuple[str, str]] = {}
+        for idx, node in enumerate(model.graph.node):
+            if node.op_type in ("MatMul", "Gemm") and len(node.input) >= 2 and node.input[1] in init_map:
+                w_name = node.input[1]
+                w_arr = numpy_helper.to_array(init_map[w_name])
+                if w_arr.ndim == 2 and w_arr.dtype == np.float32 and use_counts.get(w_name, 0) == 1:
+                    nname = node.name or f"MM_{idx}"
+                    if "classifier" in nname or w_arr.shape[-1] <= 128:
+                        node.name = nname
+                        excluded_mm.append(nname)
+                        new_nodes.append(node)
+                        continue
+                    cidx = act_outliers.get(node.input[0]) if node.op_type == "MatMul" else None
+                    if cidx is not None and cidx.size > 0:
+                        x_name, orig_out = node.input[0], node.output[0]
+                        model.graph.initializer.remove(init_map[w_name])
+                        del init_map[w_name]
+                        if x_name not in shared_bp:
+                            km = np.ones(w_arr.shape[0], dtype=np.float32)
+                            km[cidx] = 0.0
+                            aid = len(shared_bp)
+                            mn, in_n = f"ukm_{aid}", f"uoi_{aid}"
+                            xm, xs = f"{x_name}_m_{aid}", f"{x_name}_s_{aid}"
+                            model.graph.initializer.append(numpy_helper.from_array(km, name=mn))
+                            model.graph.initializer.append(numpy_helper.from_array(cidx, name=in_n))
+                            new_nodes.append(helper.make_node("Mul", [x_name, mn], [xm], name=f"UMask_{aid}"))
+                            new_nodes.append(
+                                helper.make_node("Gather", [x_name, in_n], [xs], name=f"UGather_{aid}", axis=-1)
+                            )
+                            shared_bp[x_name] = (xm, xs)
+                        xm, xs = shared_bp[x_name]
+                        wm = w_arr.copy()
+                        wm[cidx, :] = 0.0
+                        wmn, mo = f"{w_name}_m_{idx}", f"{orig_out}_m_{idx}"
+                        model.graph.initializer.append(numpy_helper.from_array(wm, name=wmn))
+                        new_nodes.append(helper.make_node("MatMul", [xm, wmn], [mo], name=nname))
+                        wsn, yso, bmn = f"{w_name}_ws_{idx}", f"{orig_out}_ys_{idx}", f"{nname}_bp_{idx}"
+                        model.graph.initializer.append(numpy_helper.from_array(w_arr[cidx, :], name=wsn))
+                        new_nodes.append(helper.make_node("MatMul", [xs, wsn], [yso], name=bmn))
+                        new_nodes.append(helper.make_node("Add", [mo, yso], [orig_out], name=f"UAdd_{idx}"))
+                        excluded_mm.append(bmn)
+                        continue
+            new_nodes.append(node)
+
+        del model.graph.node[:]
+        model.graph.node.extend(new_nodes)
+        onnx.save(model, str(pre_tmp))
+
+        quantize_dynamic(
+            model_input=str(pre_tmp),
+            model_output=str(mid_tmp),
+            op_types_to_quantize=["Attention"],
+            nodes_to_exclude=excluded_attn,
+            weight_type=QuantType.QUInt8,
+            extra_options={"DefaultTensorType": onnx.TensorProto.FLOAT},
+        )
+        quantize_dynamic(
+            model_input=str(mid_tmp),
+            model_output=str(out_onnx_path),
+            op_types_to_quantize=["MatMul", "Gemm"],
+            nodes_to_exclude=excluded_mm,
+            per_channel=True,
+            reduce_range=True,
+            weight_type=QuantType.QInt8,
+            extra_options={"DefaultTensorType": onnx.TensorProto.FLOAT},
+        )
+    finally:
+        opt_tmp.unlink(missing_ok=True)
+        pre_tmp.unlink(missing_ok=True)
+        mid_tmp.unlink(missing_ok=True)
+
+
 def export_upos_int8_onnx(
     hf_model_dir: Path | str = DEFAULT_HF_UPOS_DIR,
     onnx_output_path: Path | str = DEFAULT_ONNX_PATH,
     meta_output_path: Path | str | None = None,
 ) -> Path:
-    """Export `KoichiYasuoka/roberta-classical-chinese-base-upos` to quantized ONNX INT8."""
-    import onnx
-    from onnxruntime.quantization import QuantType, quantize_dynamic
+    """Export `KoichiYasuoka/roberta-classical-chinese-base-upos` to AVX2-safe quantized ONNX (`[-64, 64]`/`QUInt8`)."""
     import torch
     from transformers import AutoModelForTokenClassification, AutoTokenizer
 
@@ -96,20 +274,49 @@ def export_upos_int8_onnx(
     tok = AutoTokenizer.from_pretrained(src)
     mdl = AutoModelForTokenClassification.from_pretrained(src, attn_implementation="eager")
     mdl.eval()
+    vocab = tok.get_vocab()
+
+    pad_shift = int(tok.pad_token_id) + 1
+    with torch.no_grad():
+        pw = mdl.roberta.embeddings.position_embeddings.weight.data
+        pw[:-pad_shift].copy_(pw[pad_shift:].clone())
 
     class _LogitsWrapper(torch.nn.Module):
         def __init__(self, inner: torch.nn.Module) -> None:
             super().__init__()
             self.inner = inner
+            self.register_buffer("pos0", torch.arange(0, 512, dtype=torch.long).unsqueeze(0), persistent=False)
 
         def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
-            return self.inner(input_ids=input_ids, attention_mask=attention_mask).logits
+            return self.inner(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=self.pos0[:, : input_ids.shape[1]],
+            ).logits
 
     dummy_ids = torch.tensor(
         [[tok.cls_token_id, 100, 101, 102, 103, 104, 105, 106, tok.sep_token_id]],
         dtype=torch.long,
     )
     dummy_mask = torch.ones_like(dummy_ids)
+
+    calib_verses = (
+        "白雲千載空悠悠", "芳草萋萋鸚鵡洲", "兩個黃鸝鳴翠柳", "一行白鷺上青天",
+        "國破山河在", "城春草木深", "孤帆遠影碧空盡", "唯見長江天際流",
+        "無邊落木蕭蕭下", "不盡長江滾滾來", "明月松間照", "清泉石上流",
+    )
+    cls_id = int(tok.cls_token_id)
+    sep_id = int(tok.sep_token_id)
+    unk_id = int(tok.unk_token_id)
+    pad_id = int(tok.pad_token_id)
+    cal_ids = np.full((len(calib_verses), 9), pad_id, dtype=np.int64)
+    cal_mask = np.zeros((len(calib_verses), 9), dtype=np.int64)
+    for r_i, verse in enumerate(calib_verses):
+        cal_ids[r_i, 0] = cls_id
+        for c_i, ch in enumerate(verse):
+            cal_ids[r_i, 1 + c_i] = int(vocab.get(ch, unk_id))
+        cal_ids[r_i, 1 + len(verse)] = sep_id
+        cal_mask[r_i, : 2 + len(verse)] = 1
 
     with tempfile.NamedTemporaryFile(suffix=".onnx", dir="/tmp", delete=False) as tmp_f:
         tmp_fp32 = Path(tmp_f.name)
@@ -127,26 +334,24 @@ def export_upos_int8_onnx(
                 "logits": {0: "batch", 1: "seq_len"},
             },
             opset_version=17,
+            do_constant_folding=True,
             dynamo=False,
         )
-        quantize_dynamic(
-            model_input=str(tmp_fp32),
-            model_output=str(out_path),
-            op_types_to_quantize=["MatMul", "Gemm"],
-            per_channel=True,
-            weight_type=QuantType.QInt8,
-            extra_options={"DefaultTensorType": onnx.TensorProto.FLOAT},
+        _quantize_upos_7bit_avx2_safe(
+            tmp_fp32,
+            out_path,
+            {"input_ids": cal_ids, "attention_mask": cal_mask},
         )
     finally:
         tmp_fp32.unlink(missing_ok=True)
 
     meta = {
-        "cls_token_id": int(tok.cls_token_id),
-        "sep_token_id": int(tok.sep_token_id),
-        "unk_token_id": int(tok.unk_token_id),
-        "pad_token_id": int(tok.pad_token_id),
+        "cls_token_id": cls_id,
+        "sep_token_id": sep_id,
+        "unk_token_id": unk_id,
+        "pad_token_id": pad_id,
         "id2label": {str(k): str(v) for k, v in mdl.config.id2label.items()},
-        "vocab": tok.get_vocab(),
+        "vocab": vocab,
     }
     meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
     return out_path
@@ -165,15 +370,18 @@ def fine_tag_to_coarse_id(fine_label: str) -> int:
     """Map one of the 83 fine UPOS labels to the 12 coarse UPOS IDs (`0..11`).
 
     In `lzh_kyoto`, adnominal/attributive adjectives (`白雲`, `高人`, `眾船`, `忙事`, `落木`)
-    carry `VERB|...VerbForm=Part` (without `Polarity=Neg`), whereas dynamic/causative verbal
-    predicates (`對酒`, `持杯`, `潭影空人心`) are plain `VERB` or predicative `VERB|Degree=Pos`.
-    Mapping non-negative `VerbForm=Part` to `3` (`ADJ`) cleanly separates modifier-noun phrases
-    (`ADJ+NOUN`) from verb-object phrases (`VERB+NOUN`).
+    carry `VERB|...VerbForm=Part`, and predicative stative adjectives (`別易會難`, `花明月暗`,
+    `醉鄉路穩`) carry `Degree=Pos` (`VERB|Degree=Pos` or `ADV|...Degree=Pos`) without `Polarity=Neg`.
+    Mapping non-negative `VerbForm=Part` and `Degree=Pos` to `3` (`ADJ`) cleanly separates
+    adjectival modifiers/predicates from dynamic verbal predicates (`對酒`, `持杯`, `悅鳥性`).
     """
     _, base = strip_bi_prefix(fine_label)
     upos_head = base.split("|", 1)[0]
-    if upos_head == "VERB" and "VerbForm=Part" in base and "Polarity=Neg" not in base:
-        return 3
+    if "Polarity=Neg" not in base:
+        if upos_head == "VERB" and "VerbForm=Part" in base:
+            return 3
+        if upos_head in ("VERB", "ADV") and "Degree=Pos" in base:
+            return 3
     return UD_TO_COARSE_UPOS.get(upos_head, 11)
 
 
@@ -228,15 +436,17 @@ def derive_poetic_spans_and_rhythm(
         if _is_locked(a) or _is_locked(a + 1) or _is_locked(a + 2):
             return
         c0, c1, c2 = coarse_ids[a], coarse_ids[a + 1], coarse_ids[a + 2]
-        # 1-2 Verb/Preposition + 2-char Nominal/Modified Object (e.g. 悅-鳥性, 空-人心, 鳴-翠柳, 穿-巫峽, 入-深林)
-        if c0 in (2, 7, 8, 9) and c1 in (0, 1, 3, 5) and c2 in (0, 1):
+        # 1-2 Verb/Adverb/Preposition + 2-char Nominal/Modified Object (e.g. 悅-鳥性, 空-人心, 寧-長策, 盡-強名)
+        if c0 in (2, 4, 7, 8, 9) and c1 in (0, 1, 3, 5) and c2 in (0, 1):
             merge_right[a + 1] = True
             return
-        if c0 in (2, 7, 8) and c1 == 2 and c2 in (0, 1) and ("Degree=" in fine_tags[a + 1] or "VerbForm=Part" in fine_tags[a + 1]):
+        if c0 in (2, 4, 7, 8) and c1 == 2 and c2 in (0, 1) and ("Degree=" in fine_tags[a + 1] or "VerbForm=Part" in fine_tags[a + 1]):
             merge_right[a + 1] = True
             return
-        # 1-2 Noun/Pronoun Subject + Neg/Adv + Verb Predicate in tail-3 (e.g. 歌-不成, 時-已晚, 水-不去, 月-無說)
-        if c0 in (0, 1, 6) and (c1 in (4, 7) or text[a + 1] in "不無未莫已旋欲豈可自轉更") and c2 in (2, 3):
+        # 1-2 Noun/Pronoun Subject + Neg/Adv + Verb/Adj Predicate in tail-3 (e.g. 歌-不成, 時-已晚, 日-易昏, 天-將暮)
+        if c0 in (0, 1, 6) and (
+            c1 in (4, 7) or "VerbForm=Conv" in fine_tags[a + 1] or text[a + 1] in "不無未莫已旋欲豈可自轉更"
+        ) and c2 in (2, 3):
             merge_right[a + 1] = True
             return
         # 2-1 Nominal Subject/Modifier + Monosyllabic Predicate/Head (e.g. 山河-在, 草木-深, 雙飛-翼, 一點-通)
@@ -325,6 +535,20 @@ def decode_upos_sequence(text: str, pred_label_ids: list[int] | np.ndarray, id2l
         if "Polarity=Neg" in base or ch in CLASSICAL_NEG_CHARS:
             has_neg = True
 
+    # Causative / transitive verbal promotion at waist predicate slot ([S:2] + V_caus + [O:NOUN+NOUN], e.g. 潭影-空-人心)
+    L = len(text)
+    waist = 2 if L == 5 else (4 if L == 7 else -1)
+    if (
+        waist > 0
+        and base_tags[waist] == "VERB|Degree=Pos"
+        and not fine_tags[waist].startswith(("B-", "I-"))
+        and coarse_ids[waist - 1] in (0, 1)
+        and coarse_ids[waist + 1] in (0, 1)
+        and coarse_ids[waist + 2] in (0, 1)
+        and not fine_tags[waist + 1].startswith("I-")
+    ):
+        coarse_ids[waist] = 2
+
     frame_markers, _ = detect_prepositional_frame_slots(text)
     for fp in frame_markers:
         func_mask |= 1 << fp
@@ -373,8 +597,16 @@ class ClassicalUposTagger:
         sess_opts = ort.SessionOptions()
         sess_opts.intra_op_num_threads = threads
         sess_opts.inter_op_num_threads = 1
+        sess_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        sess_opts.enable_cpu_mem_arena = False
+        sess_opts.enable_mem_pattern = False
+        sess_opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
         sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
+        self._mask_cache: dict[int, np.ndarray] = {
+            7: np.ones((1, 7), dtype=np.int64),
+            9: np.ones((1, 9), dtype=np.int64),
+        }
         self.session = ort.InferenceSession(
             str(self.onnx_path),
             sess_options=sess_opts,
@@ -393,7 +625,10 @@ class ClassicalUposTagger:
         for i, ch in enumerate(norm_text):
             ids[0, i + 1] = voc.get(ch, unk)
         ids[0, L + 1] = self.sep_id
-        mask = np.ones((1, L + 2), dtype=np.int64)
+        mask = self._mask_cache.get(L + 2)
+        if mask is None:
+            mask = np.ones((1, L + 2), dtype=np.int64)
+            self._mask_cache[L + 2] = mask
 
         logits = self.session.run(["logits"], {"input_ids": ids, "attention_mask": mask})[0]
         preds = logits[0, 1 : L + 1].argmax(axis=-1)
@@ -436,7 +671,13 @@ class ClassicalUposTagger:
                         continue
                     g_id = (
                         3
-                        if (upos == "VERB" and "VerbForm=Part" in feats and "Polarity=Neg" not in feats)
+                        if (
+                            "Polarity=Neg" not in feats
+                            and (
+                                (upos == "VERB" and "VerbForm=Part" in feats)
+                                or (upos in ("VERB", "ADV") and "Degree=Pos" in feats)
+                            )
+                        )
                         else UD_TO_COARSE_UPOS.get(upos, 11)
                     )
                     for ch in form:

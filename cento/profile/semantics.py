@@ -577,6 +577,9 @@ class ClassicalSemantics:
                     for p in (0, 1):
                         if out_short[p] and bin(out_short[p]).count("1") < 3:
                             out_short[p] |= wp
+            for p, cid in enumerate(upos_res.coarse_upos[:L]):
+                if cid == 3 and out_short[p]:
+                    out_short[p] |= SEM_BIT_ACTION_STATE
             return tuple(int(x) & 0xFFFF for x in out_short)
 
         fine_tags = upos_res.fine_tags
@@ -640,7 +643,7 @@ class ClassicalSemantics:
                         m = (m & ~SEM_BIT_ACTION_STATE) | SEM_BIT_STEM_PROPER
                 elif coarse == 5 or ch in _NUMERAL_CHARS:  # NUM
                     m = (m & ~SEM_BIT_ACTION_STATE) | SEM_BIT_NUMBER_MEAS
-                elif coarse == 3:  # ADJ (attributive modifier, e.g. `白雲`, `高人`, `忙事`, `眾船`)
+                elif coarse == 3:  # ADJ (attributive & predicative stative adjectives, e.g. `白雲`, `明/暗`, `易/難`, `穩`, `羞`)
                     attr_keep = (
                         SEM_BIT_COLOR_LIGHT
                         | SEM_BIT_NUMBER_MEAS
@@ -649,8 +652,7 @@ class ClassicalSemantics:
                         | SEM_BIT_EMOTION_SENSE
                         | SEM_BIT_ACTION_STATE
                     )
-                    kept = m & attr_keep
-                    m = kept if kept != 0 else (m | SEM_BIT_ACTION_STATE)
+                    m = (m & attr_keep) | SEM_BIT_ACTION_STATE
                 elif coarse == 2:  # VERB (dynamic / causative predicates)
                     if _is_strict_predicate_slot(pos, L, coarse_ids):
                         # Core predicate verb (e.g. "潭影空人心" 空@pos2): prune nominal sky/geography bits!
@@ -681,8 +683,8 @@ class ClassicalSemantics:
                 if out[pos] and bin(out[pos]).count("1") < 3:
                     out[pos] |= SEM_BIT_NUMBER_MEAS
 
-        # Pre-predicate adverbial slot before clause-final verb (e.g. 野橋霜正滑 / 江路雪初融)
-        if L >= 4 and coarse_ids[L - 1] == 2 and norm_text[L - 2] in _PRE_VERB_ADVERBS:
+        # Pre-predicate adverbial slot before clause-final verb/stative-adj (e.g. 野橋霜正滑 / 江路雪初融)
+        if L >= 4 and coarse_ids[L - 1] in (2, 3) and norm_text[L - 2] in _PRE_VERB_ADVERBS:
             out[L - 2] |= SEM_BIT_ACTION_STATE
 
         # Reduplication AA (e.g. 淡淡 / 濛濛 / 蕭蕭) -> stative descriptor
