@@ -42,15 +42,17 @@ from cento.constants import (
     WEIGHTS_JSON_PATH,
 )
 from cento.profile.semantics import detect_prepositional_frame_slots
+from cento.profile.upos import CANONICAL_RHYTHMS
 from cento.recall.borrow_dict import BorrowDictionary, get_default_borrow_dict
 from cento.recall.buckets import expand_to_macro_domain
 from cento.scoring.defects import (
     LexicalKnowledgeBase,
     _get_static_char_sem_mask,
     analyze_couplet_relations,
-    canonical_topo_pattern,
+    content_rep_groups,
     evaluate_intra_topology,
     get_default_lexical_kb,
+    is_clause_final_particle_tail,
 )
 from cento.scoring.tiers import TierAnalysis, evaluate_tonal_tier
 
@@ -142,11 +144,11 @@ def compute_bounded_score(
     w_b: float = 0.08,
     min_defect_factor: float = 0.05,
 ) -> float:
-    """Bounded positive composite score (§2.3), 100% isomorphic with `schemas.compute_composite_score`."""
+    """Bounded positive composite score (§2.3, capped at `<= 1.0`), 100% isomorphic with `schemas.compute_composite_score`."""
     s_struct = (1.0 - alpha) * float(s_syn) + alpha * float(s_sem) + float(topo_bonus)
     tone_factor = float(tier_gamma) ** float(w_t)
     defect_factor = max(float(min_defect_factor), 1.0 - float(w_d) * float(delta_sum))
-    return float(s_struct * tone_factor * defect_factor + float(w_b) * float(bonus_anti))
+    return min(1.0, float(s_struct * tone_factor * defect_factor + float(w_b) * float(bonus_anti)))
 
 
 @dataclass(slots=True)
@@ -174,8 +176,23 @@ class _LineView:
     title_simp: str
     has_variant: bool
     ccpoem_cos: float
+    channels: tuple[str, ...] = ()
     is_same_poem: bool = False
     is_origin_couplet: bool = False
+
+
+def _spans_from_rhythm_id(rhythm_id: int, length: int) -> tuple[tuple[int, int], ...] | None:
+    """Reconstruct canonical word spans from 4-bit `rhythm_id` (`0..14`) when unpacking 32B bucket records."""
+    if 0 <= rhythm_id < len(CANONICAL_RHYTHMS):
+        parts = [int(p) for p in CANONICAL_RHYTHMS[rhythm_id].split("-")]
+        if sum(parts) == length:
+            spans: list[tuple[int, int]] = []
+            cur = 0
+            for step in parts:
+                spans.append((cur, cur + step))
+                cur += step
+            return tuple(spans)
+    return None
 
 
 def _to_simp_char_aligned(text_trad: str) -> str:
@@ -206,8 +223,15 @@ def _adapt_line(obj: Any, default_role: str = "down") -> _LineView:
     if not has_neg and any(ch in ("無", "莫", "不", "未", "非", "靡") for ch in text_trad):
         has_neg = True
 
+    rhythm_id = int(get("rhythm_id", 0))
     spans_raw = get("word_spans")
-    spans = tuple((int(a), int(b)) for a, b in spans_raw) if spans_raw else None
+    spans = (
+        tuple((int(a), int(b)) for a, b in spans_raw)
+        if spans_raw
+        else _spans_from_rhythm_id(rhythm_id, L)
+    )
+    raw_channels = get("channels")
+    channels = tuple(str(ch) for ch in raw_channels) if raw_channels else ()
 
     author = str(get("author") or "")
     author_simp = str(get("author_simp") or (_T2S.convert(author) if author else ""))
@@ -226,7 +250,7 @@ def _adapt_line(obj: Any, default_role: str = "down") -> _LineView:
         sem_masks=sem_masks,
         func_mask=func_mask,
         has_neg=has_neg,
-        rhythm_id=int(get("rhythm_id", 0)),
+        rhythm_id=rhythm_id,
         intra_topo_id=int(get("intra_topo_id", 0)),
         word_spans=spans,
         author=author,
@@ -236,9 +260,85 @@ def _adapt_line(obj: Any, default_role: str = "down") -> _LineView:
         title_simp=title_simp,
         has_variant=bool(get("has_variant", False)),
         ccpoem_cos=float(get("ccpoem_cos", 0.0)),
+        channels=channels,
         is_same_poem=bool(get("is_same_poem", False)),
         is_origin_couplet=bool(get("is_origin_couplet", False)),
     )
+
+
+def _compute_position_upos_matches(
+    up: _LineView,
+    down: _LineView,
+    borrow_hits: Mapping[int, int] | None = None,
+    topo_positions: set[int] | None = None,
+    wuqing_static_positions: set[int] | None = None,
+) -> tuple[list[bool], float, bool, bool]:
+    """Single source of truth for per-position UPOS alignment (`char_grid.upos_match` & `upos_mismatch_cnt`)."""
+    L = min(up.length, down.length)
+    if L == 0:
+        return [], 1.0, False, False
+
+    u_tail_part = is_clause_final_particle_tail(up.text_trad[:L], up.coarse_upos, up.sem_masks)
+    d_tail_part = is_clause_final_particle_tail(down.text_trad[:L], down.coarse_upos, down.sem_masks)
+    tail_part_mismatch = u_tail_part != d_tail_part
+
+    u_f_mark, u_nom_slots = detect_prepositional_frame_slots(up.text_trad[:L])
+    d_f_mark, d_nom_slots = detect_prepositional_frame_slots(down.text_trad[:L])
+    both_framed = bool(u_nom_slots and d_nom_slots)
+
+    matches: list[bool] = []
+    for i in range(L):
+        u_id = min(11, max(0, up.coarse_upos[i]))
+        d_id = min(11, max(0, down.coarse_upos[i]))
+        is_wq_pos = bool(wuqing_static_positions and i in wuqing_static_positions)
+
+        if i == L - 1 and tail_part_mismatch and not is_wq_pos:
+            matches.append(False)
+            continue
+        if (
+            (borrow_hits is not None and i in borrow_hits)
+            or is_wq_pos
+            or (topo_positions is not None and i in topo_positions)
+            or (both_framed and ((i in u_nom_slots and i in d_nom_slots) or (i in u_f_mark and i in d_f_mark)))
+            or (i == L - 1 and u_tail_part and d_tail_part)
+        ):
+            matches.append(True)
+            continue
+        if i in (0, 2) and i + 1 < L:
+            u_next = min(11, max(0, up.coarse_upos[i + 1]))
+            d_next = min(11, max(0, down.coarse_upos[i + 1]))
+            # Disyllabic modifier-noun head parity (`暮年 [NOUN+NOUN]` <-> `浮世 [ADJ+NOUN]`)
+            if u_next in (0, 1) and d_next in (0, 1) and u_id in (0, 1, 3) and d_id in (0, 1, 3):
+                matches.append(True)
+                continue
+            # Modifier-noun `[ADJ+NOUN]` (`落梅`) MUST NOT falsely match verbal predicate head `[VERB+...]` (`望遠`)
+            if (u_id == 3 and u_next in (0, 1) and d_id == 2) or (d_id == 3 and d_next in (0, 1) and u_id == 2):
+                matches.append(False)
+                continue
+        if (
+            L == 7
+            and i == 4
+            and up.rhythm_id == 8
+            and down.rhythm_id == 8
+            and min(11, max(0, up.coarse_upos[6])) in (0, 1)
+            and min(11, max(0, down.coarse_upos[6])) in (0, 1)
+            and u_id in (2, 4, 7, 8)
+            and d_id in (2, 4, 7, 8)
+        ):
+            matches.append(True)
+            continue
+
+        matches.append(bool(_UPOS_COMPAT[u_id][d_id] >= 0.70))
+
+    u_tail_id = min(11, max(0, up.coarse_upos[L - 1]))
+    d_tail_id = min(11, max(0, down.coarse_upos[L - 1]))
+    if tail_part_mismatch:
+        tail_compat = 0.0
+    elif u_tail_part and d_tail_part:
+        tail_compat = 1.0
+    else:
+        tail_compat = float(_UPOS_COMPAT[u_tail_id][d_tail_id])
+    return matches, tail_compat, u_tail_part, d_tail_part
 
 
 def compute_rule_structural_scores(
@@ -262,22 +362,45 @@ def compute_rule_structural_scores(
     u_f_mark, u_nom_slots = detect_prepositional_frame_slots(up.text_trad[:L])
     d_f_mark, d_nom_slots = detect_prepositional_frame_slots(down.text_trad[:L])
     both_framed = bool(u_nom_slots and d_nom_slots)
+    u_tail_part = is_clause_final_particle_tail(up.text_trad[:L], up.coarse_upos, up.sem_masks)
+    d_tail_part = is_clause_final_particle_tail(down.text_trad[:L], down.coarse_upos, down.sem_masks)
 
     for i in range(L):
         u_id = min(11, max(0, up.coarse_upos[i]))
         d_id = min(11, max(0, down.coarse_upos[i]))
         compat = _UPOS_COMPAT[u_id][d_id]
-        if borrow_hits and i in borrow_hits:
-            compat = max(compat, 0.92)
-        if topo_positions and i in topo_positions:
-            compat = max(compat, 0.88)
-        if both_framed and ((i in u_nom_slots and i in d_nom_slots) or (i in u_f_mark and i in d_f_mark)):
-            compat = max(compat, 0.90)
+        if i == L - 1 and (u_tail_part != d_tail_part):
+            compat = 0.05
+        else:
+            if borrow_hits and i in borrow_hits:
+                compat = max(compat, 0.92)
+            if topo_positions and i in topo_positions:
+                compat = max(compat, 0.88)
+            if both_framed and ((i in u_nom_slots and i in d_nom_slots) or (i in u_f_mark and i in d_f_mark)):
+                compat = max(compat, 0.90)
+            if i in (0, 2) and i + 1 < L:
+                u_next = min(11, max(0, up.coarse_upos[i + 1]))
+                d_next = min(11, max(0, down.coarse_upos[i + 1]))
+                if u_next in (0, 1) and d_next in (0, 1) and u_id in (0, 1, 3) and d_id in (0, 1, 3):
+                    compat = max(compat, 0.88)
+                elif (u_id == 3 and u_next in (0, 1) and d_id == 2) or (d_id == 3 and d_next in (0, 1) and u_id == 2):
+                    compat = min(compat, 0.25)
+            if (
+                L == 7
+                and i == 4
+                and up.rhythm_id == 8
+                and down.rhythm_id == 8
+                and min(11, max(0, up.coarse_upos[6])) in (0, 1)
+                and min(11, max(0, down.coarse_upos[6])) in (0, 1)
+                and u_id in (2, 4, 7, 8)
+                and d_id in (2, 4, 7, 8)
+            ):
+                compat = max(compat, 0.86)
         upos_acc += pos_w[i] * compat
 
         u_func = u_id in FUNCTION_UPOS_IDS or up.text_trad[i] in FUNCTION_CHARS
         d_func = d_id in FUNCTION_UPOS_IDS or down.text_trad[i] in FUNCTION_CHARS
-        if u_func and d_func:
+        if u_func and d_func and not (i == L - 1 and (u_tail_part != d_tail_part)):
             sem_acc += 0.6 * pos_w[i]
             sem_weight_total += 0.6 * pos_w[i]
             continue
@@ -310,13 +433,8 @@ def compute_rule_structural_scores(
             # Parallel dynamic verbs/adjectives with compatible UPOS still carry moderate semantic affinity
             sem_acc += pos_w[i] * 0.45
 
-    rhythm_bonus = 0.0
-    if up.word_spans and down.word_spans:
-        rhythm_bonus = 1.0 if up.word_spans == down.word_spans else 0.45
-    elif up.rhythm_id == down.rhythm_id:
-        rhythm_bonus = 1.0
-    else:
-        rhythm_bonus = 0.55
+    # Score rhythm match consistently via `rhythm_id` so 32B bucket records & online profiles yield identical scores!
+    rhythm_bonus = 1.0 if up.rhythm_id == down.rhythm_id else 0.50
 
     s_syn = min(1.0, max(0.0, 0.80 * (upos_acc / w_total) + 0.20 * rhythm_bonus))
     s_sem = min(1.0, max(0.0, sem_acc / max(1e-6, sem_weight_total)))
@@ -342,19 +460,31 @@ def _build_char_grid(
     tier_info: TierAnalysis,
     relation_tags: Sequence[str],
     borrow_hits: Mapping[int, int] | None = None,
+    topo_positions: set[int] | None = None,
     wuqing_static_positions: set[int] | None = None,
+    pos_upos_matches: Sequence[bool] | None = None,
 ) -> list[dict[str, Any]]:
     L = min(up.length, down.length)
+    if pos_upos_matches is None or len(pos_upos_matches) < L:
+        computed_matches, _, u_tp, d_tp = _compute_position_upos_matches(
+            up,
+            down,
+            borrow_hits=borrow_hits,
+            topo_positions=topo_positions,
+            wuqing_static_positions=wuqing_static_positions,
+        )
+    else:
+        computed_matches = list(pos_upos_matches)
+        u_tp = is_clause_final_particle_tail(up.text_trad[:L], up.coarse_upos, up.sem_masks)
+        d_tp = is_clause_final_particle_tail(down.text_trad[:L], down.coarse_upos, down.sem_masks)
+    tail_part_mismatch = u_tp != d_tp
+
     grid: list[dict[str, Any]] = []
     for i in range(L):
         u_id = min(11, max(0, up.coarse_upos[i]))
         d_id = min(11, max(0, down.coarse_upos[i]))
         is_wq_pos = bool(wuqing_static_positions and i in wuqing_static_positions)
-        upos_match = bool(
-            _UPOS_COMPAT[u_id][d_id] >= 0.70
-            or (borrow_hits is not None and i in borrow_hits)
-            or is_wq_pos
-        )
+        upos_match = bool(computed_matches[i] or is_wq_pos)
 
         u_func = u_id in FUNCTION_UPOS_IDS or up.text_trad[i] in FUNCTION_CHARS
         d_func = d_id in FUNCTION_UPOS_IDS or down.text_trad[i] in FUNCTION_CHARS
@@ -368,6 +498,7 @@ def _build_char_grid(
         rel_tag = relation_tags[i] if i < len(relation_tags) else ""
         sem_match = bool(
             not is_non_exempt_same
+            and not (i == L - 1 and tail_part_mismatch and not is_wq_pos)
             and (sem_inter or (u_func and d_func) or rel_tag in ("#", "=", "↔"))
         )
 
@@ -530,12 +661,26 @@ class CoupletScorer:
                     if (u_is_vo and d_is_np) or (d_is_vo and u_is_np):
                         construct_mismatch = True
 
+        pos_upos_matches, tail_upos_compat, u_tail_part, d_tail_part = _compute_position_upos_matches(
+            up_view,
+            down_view,
+            borrow_hits=borrow_hits,
+            topo_positions=pre_topo_pos,
+        )
+        upos_mismatch_cnt = sum(1 for m in pos_upos_matches if not m)
+        tail_part_mismatch = u_tail_part != d_tail_part
+
         # Classical 7-char `2-2-2-1` historical toponym & predicate-subtype isomorphism check (§1.2, §2.4):
         u_hist_prop46 = L_pair == 7 and len(u_txt) >= 7 and u_txt[4:6] in self.borrow_dict.proper_fixes
         d_hist_prop46 = L_pair == 7 and len(d_txt) >= 7 and d_txt[4:6] in self.borrow_dict.proper_fixes
         strict_2221_isomorphic = False
         subtype_syn_scale = 0.80 if construct_mismatch else 1.0
         subtype_sem_scale = 0.85 if construct_mismatch else 1.0
+
+        # Sentence-final modal particle vs content tail asymmetry (`流水落花春去也 / 新秋過雨月如霜`)
+        if tail_part_mismatch:
+            subtype_syn_scale *= 0.72
+            subtype_sem_scale *= 0.75
 
         # Deflate cross-encoder token-identity self-attention inflation on non-exempt same-position collisions (`不 == 不`)
         non_exempt_same = sum(
@@ -545,16 +690,17 @@ class CoupletScorer:
             subtype_syn_scale *= 0.86 ** non_exempt_same
             subtype_sem_scale *= 0.90 ** non_exempt_same
 
-        # Deflate broken repetition conservation when query requires intra-line repetition topology
-        if q_role_for_topo in ("up", "down") and not pre_topo_pos:
-            _, req_grps = canonical_topo_pattern(u_txt[:L_pair] if q_role_for_topo == "up" else d_txt[:L_pair])
-            _, oth_grps = canonical_topo_pattern(d_txt[:L_pair] if q_role_for_topo == "up" else u_txt[:L_pair])
-            if req_grps:
-                req_e = {(a, b) for g in req_grps for ia, a in enumerate(g) for b in g[ia + 1 :]}
-                oth_e = {(a, b) for g in oth_grps for ia, a in enumerate(g) for b in g[ia + 1 :]}
-                if not (req_e & oth_e):
-                    subtype_syn_scale *= 0.76 if len(req_grps) >= 2 else 0.86
-                    subtype_sem_scale *= 0.78 if len(req_grps) >= 2 else 0.88
+        # Symmetric intra-line repetition conservation deflation (identical across `search` and `explain`)
+        if not pre_topo_pos:
+            u_c_grps = content_rep_groups(u_txt[:L_pair])
+            d_c_grps = content_rep_groups(d_txt[:L_pair])
+            if u_c_grps or d_c_grps:
+                u_e = {(a, b) for g in u_c_grps for ia, a in enumerate(g) for b in g[ia + 1 :]}
+                d_e = {(a, b) for g in d_c_grps for ia, a in enumerate(g) for b in g[ia + 1 :]}
+                if not u_c_grps or not d_c_grps or not (u_e & d_e):
+                    max_g = max(len(u_c_grps), len(d_c_grps))
+                    subtype_syn_scale *= 0.76 if max_g >= 2 else 0.86
+                    subtype_sem_scale *= 0.78 if max_g >= 2 else 0.88
 
         if (u_hist_prop46 or d_hist_prop46) and not pre_topo_pos and not borrow_hits:
             u_is_vv = u_upos[2:4] == (2, 2)
@@ -601,25 +747,47 @@ class CoupletScorer:
                     subtype_syn_scale *= 0.90
                     subtype_sem_scale *= 0.88
 
+        # Monotonic structural attenuation when `upos_mismatch_cnt >= 2` so Cross-Encoder single-sentence
+        # fluency shortcuts (`急流勇退真難事`, `亭高望遠破天慳`) never override positional misalignment!
+        if upos_mismatch_cnt >= 4:
+            mis_syn_scale, mis_sem_scale = 0.60, 0.68
+        elif upos_mismatch_cnt == 3:
+            mis_syn_scale, mis_sem_scale = 0.72, 0.80
+        elif upos_mismatch_cnt == 2:
+            mis_syn_scale, mis_sem_scale = 0.84, 0.90
+        else:
+            mis_syn_scale, mis_sem_scale = 1.0, 1.0
+
         if rerank_out is not None and "s_syn" in rerank_out and "s_sem" in rerank_out:
             m_syn = float(min(1.0, max(0.0, rerank_out["s_syn"])))
             m_sem = float(min(1.0, max(0.0, rerank_out["s_sem"])))
             p_anti_m = float(rerank_out.get("p_anti", 0.0))
             has_antonym_anchor = p_anti_m >= 0.35 and any(
-                self.kb.is_antonym(u_txt[i], d_txt[i]) for i in range(L_pair)
+                self.kb.is_antonym(u_txt[i], d_txt[i])
+                and (
+                    (u_txt[i] in ("有", "無") and d_txt[i] in ("有", "無"))
+                    or _UPOS_COMPAT[min(11, max(0, u_upos[i]))][min(11, max(0, d_upos[i]))] >= 0.45
+                )
+                for i in range(L_pair)
             )
             if strict_2221_isomorphic:
                 s_syn = max(m_syn, rule_syn, 0.96)
                 s_sem = max(m_sem, rule_sem, 0.94)
-            elif borrow_hits or pre_topo_pos or has_antonym_anchor:
-                s_syn = max(m_syn, rule_syn) * min(1.0, subtype_syn_scale if non_exempt_same > 0 or construct_mismatch else 1.0)
-                s_sem = max(m_sem, rule_sem) * min(1.0, subtype_sem_scale if non_exempt_same > 0 or construct_mismatch else 1.0)
+            elif pre_topo_pos:
+                s_syn = max(m_syn, rule_syn) * min(1.0, subtype_syn_scale)
+                s_sem = max(m_sem, rule_sem) * min(1.0, subtype_sem_scale)
+            elif upos_mismatch_cnt >= 2:
+                s_syn = (0.55 * m_syn + 0.45 * rule_syn) * subtype_syn_scale * mis_syn_scale
+                s_sem = (0.60 * m_sem + 0.40 * rule_sem) * subtype_sem_scale * mis_sem_scale
+            elif borrow_hits or has_antonym_anchor:
+                s_syn = max(m_syn, rule_syn) * min(1.0, subtype_syn_scale)
+                s_sem = max(m_sem, rule_sem) * min(1.0, subtype_sem_scale)
             else:
                 s_syn = (0.85 * m_syn + 0.15 * rule_syn) * subtype_syn_scale
                 s_sem = (0.85 * m_sem + 0.15 * rule_sem) * subtype_sem_scale
         else:
-            s_syn = rule_syn * subtype_syn_scale
-            s_sem = rule_sem * subtype_sem_scale
+            s_syn = rule_syn * subtype_syn_scale * min(1.0, mis_syn_scale + (0.08 if upos_mismatch_cnt >= 2 else 0.0))
+            s_sem = rule_sem * subtype_sem_scale * min(1.0, mis_sem_scale + (0.06 if upos_mismatch_cnt >= 2 else 0.0))
 
         rel = analyze_couplet_relations(
             up_text=up_view.text_trad,
@@ -645,6 +813,10 @@ class CoupletScorer:
             allow_wuqing=allow_wuqing,
             query_role=q_role_for_topo,
             construct_mismatch=construct_mismatch,
+            upos_mismatch_cnt=upos_mismatch_cnt,
+            tail_upos_compat=tail_upos_compat,
+            up_tail_is_part=u_tail_part,
+            down_tail_is_part=d_tail_part,
         )
 
         if STYLE_WUQING in rel.styles and rel.wuqing_static_positions:
@@ -671,7 +843,9 @@ class CoupletScorer:
             tier_info,
             rel.relation_tags,
             borrow_hits=borrow_hits,
+            topo_positions=pre_topo_pos,
             wuqing_static_positions=rel.wuqing_static_positions,
+            pos_upos_matches=pos_upos_matches,
         )
 
         styles_trad = [TAG_DISPLAY_TRAD.get(t, t) for t in rel.styles]
@@ -738,6 +912,9 @@ class CoupletScorer:
                 or (q_view.poem_id >= 0 and c_view.poem_id >= 0 and q_view.poem_id == c_view.poem_id)
             )
 
+            eff_cos: float | None = (
+                None if (c_view.ccpoem_cos == 0.0 and "C" not in c_view.channels) else c_view.ccpoem_cos
+            )
             scored, _, _ = self._score_oriented_pair(
                 up_view=up_v,
                 down_view=down_v,
@@ -745,7 +922,7 @@ class CoupletScorer:
                 candidate_role=cand_role,
                 is_same_poem=is_same,
                 rerank_out=r_out,
-                ccpoem_cos=c_view.ccpoem_cos,
+                ccpoem_cos=eff_cos,
                 w=w,
                 allow_wuqing=False,
             )

@@ -25,6 +25,7 @@ import opencc
 
 from cento.constants import (
     CLASSICAL_NEG_CHARS,
+    CLAUSE_FINAL_PARTICLES,
     CONTENT_UPOS_IDS,
     DATASETS_DIR,
     DEFECT_CROSS_POS_REPEAT,
@@ -216,6 +217,64 @@ LIUSHUI_CORRELATIVE_PAIRS: tuple[tuple[str, str], ...] = (
 
 # Prevent OpenCC s2t one-to-many modern false merges on tricky single chars
 _SAFE_S2T = opencc.OpenCC("s2t")
+
+# Closed classical clause-final modal particles (`CLAUSE_FINAL_PARTICLES` + Chuci/archaic `夫/些`);
+# excludes modern/onomatopoeic/suffix `PART=10` tokens like `喃呢`, `蕭然`, `歸去來`, `呈了`.
+_CLASSICAL_MODAL_PARTICLE_TAILS: frozenset[str] = CLAUSE_FINAL_PARTICLES | frozenset("夫些")
+
+# Coarse UPOS compatibility table for syntactic antonym & Gongdui gating
+_DEFECT_UPOS_COMPAT: tuple[tuple[float, ...], ...] = (
+    # NOUN  PROPN VERB  ADJ   ADV   NUM   PRON  AUX   ADP   CONJ  PART  OTHER
+    (1.00, 0.74, 0.15, 0.25, 0.05, 0.30, 0.30, 0.00, 0.05, 0.00, 0.00, 0.20),  # 0 NOUN
+    (0.74, 1.00, 0.10, 0.20, 0.05, 0.25, 0.25, 0.00, 0.05, 0.00, 0.00, 0.20),  # 1 PROPN
+    (0.15, 0.10, 1.00, 0.72, 0.25, 0.05, 0.05, 0.35, 0.25, 0.05, 0.05, 0.15),  # 2 VERB
+    (0.25, 0.20, 0.72, 1.00, 0.35, 0.25, 0.10, 0.20, 0.10, 0.05, 0.05, 0.15),  # 3 ADJ
+    (0.05, 0.05, 0.25, 0.35, 1.00, 0.15, 0.20, 0.40, 0.35, 0.35, 0.25, 0.15),  # 4 ADV
+    (0.30, 0.25, 0.05, 0.25, 0.15, 1.00, 0.20, 0.00, 0.00, 0.00, 0.00, 0.15),  # 5 NUM
+    (0.30, 0.25, 0.05, 0.10, 0.20, 0.20, 1.00, 0.25, 0.20, 0.15, 0.20, 0.15),  # 6 PRON
+    (0.00, 0.00, 0.35, 0.20, 0.40, 0.00, 0.25, 1.00, 0.35, 0.30, 0.35, 0.15),  # 7 AUX
+    (0.05, 0.05, 0.25, 0.10, 0.35, 0.00, 0.20, 0.35, 1.00, 0.45, 0.30, 0.15),  # 8 ADP
+    (0.00, 0.00, 0.05, 0.05, 0.35, 0.00, 0.15, 0.30, 0.45, 1.00, 0.35, 0.15),  # 9 CONJ
+    (0.00, 0.00, 0.05, 0.05, 0.25, 0.00, 0.20, 0.35, 0.30, 0.35, 1.00, 0.20),  # 10 PART
+    (0.20, 0.20, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.20, 0.60),  # 11 OTHER
+)
+
+
+def is_clause_final_particle_tail(
+    text: str,
+    upos_seq: Sequence[int],
+    sem_seq: Sequence[int],
+) -> bool:
+    """Return True iff the line's final character is a genuine clause-final modal particle."""
+    L = len(text)
+    if L == 0:
+        return False
+    ch = text[L - 1]
+    if ch not in _CLASSICAL_MODAL_PARTICLE_TAILS:
+        return False
+    u_id = int(upos_seq[L - 1]) if len(upos_seq) >= L else 11
+    s_mask = int(sem_seq[L - 1]) if len(sem_seq) >= L else 0
+    if ch in ("夫", "些"):
+        return bool(u_id == 10 and s_mask == 0)
+    # Exclude concrete nouns/toponyms sharing glyph (`若耶`[PROPN+Geo], `傾耳`[NOUN+Body])
+    if u_id in (0, 1) and s_mask != 0:
+        return False
+    return True
+
+
+def content_rep_groups(text: str) -> tuple[tuple[int, ...], ...]:
+    """Return intra-line character repetition groups excluding `SAME_POS_EXEMPT_PARTICLES`."""
+    _, grps = canonical_topo_pattern(text)
+    return tuple(g for g in grps if text[g[0]] not in SAME_POS_EXEMPT_PARTICLES)
+
+
+def _are_upos_antonym_compatible(u_id: int, d_id: int, uc: str, dc: str) -> bool:
+    """Guard against false antonyms across syntactically incompatible slots (e.g. `砌下`[NOUN] vs `亭高`[ADJ/VERB])."""
+    if uc in ("有", "無") and dc in ("有", "無"):
+        return True
+    ui = min(11, max(0, int(u_id)))
+    di = min(11, max(0, int(d_id)))
+    return _DEFECT_UPOS_COMPAT[ui][di] >= 0.45
 
 
 def canonical_topo_pattern(text: str) -> tuple[tuple[int, ...], tuple[tuple[int, ...], ...]]:
@@ -604,6 +663,10 @@ def analyze_couplet_relations(
     allow_wuqing: bool = False,
     query_role: Literal["up", "down", "pair"] = "pair",
     construct_mismatch: bool = False,
+    upos_mismatch_cnt: int | None = None,
+    tail_upos_compat: float | None = None,
+    up_tail_is_part: bool | None = None,
+    down_tail_is_part: bool | None = None,
 ) -> DefectAnalysis:
     """Run full poetic defect & style judgement on an aligned upper/lower couplet."""
     lex_kb = kb or get_default_lexical_kb()
@@ -637,38 +700,45 @@ def analyze_couplet_relations(
     if intra_topo_valid:
         diagnostics.append(f"句内自重拓扑同构（位置 {[p + 1 for p in sorted(topo_positions)]}），获回环巧对加成 +{topo_bonus:.2f}")
 
-    # Enforce structural repetition conservation during retrieval (`query_role in ("up", "down")`)
+    # Enforce symmetric structural repetition conservation across BOTH retrieval (`up`/`down`) AND `pair` evaluation!
+    up_c_rep = content_rep_groups(up_text[:L])
+    dn_c_rep = content_rep_groups(down_text[:L])
     topo_mismatch_detected = False
-    if query_role in ("up", "down") and not intra_topo_valid:
-        req_groups = up_rep_groups if query_role == "up" else dn_rep_groups
-        oth_groups = dn_rep_groups if query_role == "up" else up_rep_groups
-        req_edges = {(i, j) for grp in req_groups for idx_a, i in enumerate(grp) for j in grp[idx_a + 1 :]}
-        oth_edges = {(i, j) for grp in oth_groups for idx_a, i in enumerate(grp) for j in grp[idx_a + 1 :]}
-        if req_edges:
-            matched_edges = len(req_edges & oth_edges)
-            topo_mismatch_detected = True
-            if matched_edges == 0:
-                d_topo = 0.40 if len(req_groups) >= 2 else 0.24
-                diagnostics.append(f"未应重字：原句含 {len(req_groups)} 组句内复字格，配句未以同位复字相呼应（-{d_topo:.2f}）")
+    if not intra_topo_valid and (up_c_rep or dn_c_rep):
+        if not up_c_rep or not dn_c_rep:
+            active_grps = up_c_rep if up_c_rep else dn_c_rep
+            has_adj_or_triple = any(
+                len(grp) >= 3 or any((grp[k + 1] - grp[k]) == 1 for k in range(len(grp) - 1))
+                for grp in active_grps
+            )
+            if len(active_grps) >= 2:
+                d_topo = 0.38
+            elif has_adj_or_triple:
+                d_topo = 0.18
             else:
-                d_topo = 0.14
-                diagnostics.append(f"未应重字：原句含 {len(req_groups)} 组句内复字，配句仅呼应部分复字位（-{d_topo:.2f}）")
-            defects.append(DEFECT_TOPO_MISMATCH)
-            delta_breakdown[DEFECT_TOPO_MISMATCH] = d_topo
-        elif oth_groups and any((grp[k + 1] - grp[k]) == 1 for grp in oth_groups for k in range(len(grp) - 1)):
-            # Query has NO repetition (`兩個黃鸝...`), candidate injects unrequested adjacent reduplication (`雙雙白鷺...`)
+                d_topo = 0.16
             topo_mismatch_detected = True
-            d_topo = 0.12
             defects.append(DEFECT_TOPO_MISMATCH)
             delta_breakdown[DEFECT_TOPO_MISMATCH] = d_topo
-            diagnostics.append(f"未应重字：原句无叠字而配句单侧使用叠字，句格不对称（-{d_topo:.2f}）")
-    elif not intra_topo_valid and (len(up_rep_groups) >= 2 or len(dn_rep_groups) >= 2):
-        # In free-pair evaluation (`query_role == "pair"`), multi-group loop asymmetry is also broken conservation
-        topo_mismatch_detected = True
-        d_topo = 0.36
-        defects.append(DEFECT_TOPO_MISMATCH)
-        delta_breakdown[DEFECT_TOPO_MISMATCH] = d_topo
-        diagnostics.append(f"未应重字：一联含多组复字回环而对句未以同格复字呼应（-{d_topo:.2f}）")
+            if has_adj_or_triple and len(active_grps) == 1:
+                diagnostics.append(f"未应重字：原句无叠字而单侧使用叠字，句格不对称（-{d_topo:.2f}）")
+            else:
+                diagnostics.append(
+                    f"未应重字：单侧含 {len(active_grps)} 组句内复字而对句未以同位复字相呼应（-{d_topo:.2f}）"
+                )
+        else:
+            u_edges = {(i, j) for grp in up_c_rep for idx_a, i in enumerate(grp) for j in grp[idx_a + 1 :]}
+            d_edges = {(i, j) for grp in dn_c_rep for idx_a, i in enumerate(grp) for j in grp[idx_a + 1 :]}
+            if u_edges != d_edges:
+                topo_mismatch_detected = True
+                if u_edges & d_edges:
+                    d_topo = 0.14
+                    diagnostics.append(f"未应重字：上下联含句内复字，仅呼应部分复字位（-{d_topo:.2f}）")
+                else:
+                    d_topo = 0.38 if max(len(up_c_rep), len(dn_c_rep)) >= 2 else 0.18
+                    diagnostics.append(f"未应重字：上下联虽各含复字但字位错落不同构（-{d_topo:.2f}）")
+                defects.append(DEFECT_TOPO_MISMATCH)
+                delta_breakdown[DEFECT_TOPO_MISMATCH] = d_topo
 
     same_pos_collisions: list[int] = []
     exempt_func_positions: set[int] = set()
@@ -754,12 +824,19 @@ def analyze_couplet_relations(
         )
 
         if span_len == 2 and lex_kb.is_antonym(u_sub, d_sub):
-            antonym_positions.update(range(s, e))
-            if any(up_upos[k] in (2, 3) or down_upos[k] in (2, 3) for k in range(s, e)):
-                antonymous_predicate = True
-            if not is_func_span:
-                content_span_count += 1
-            continue
+            compat_positions = [
+                k
+                for k in range(s, e)
+                if _are_upos_antonym_compatible(up_upos[k], down_upos[k], up_text[k], down_text[k])
+            ]
+            is_direct_2char_ant = frozenset((u_sub, d_sub)) in lex_kb.antonym_pairs
+            if (is_direct_2char_ant and compat_positions) or len(compat_positions) == 2:
+                antonym_positions.update(range(s, e))
+                if any(up_upos[k] in (2, 3) or down_upos[k] in (2, 3) for k in range(s, e)):
+                    antonymous_predicate = True
+                if not is_func_span:
+                    content_span_count += 1
+                continue
 
         if span_len == 2 and lex_kb.is_synonym(u_sub, d_sub):
             if not is_func_span:
@@ -778,7 +855,7 @@ def analyze_couplet_relations(
                 or (((up_func_mask >> k) & 1) and ((down_func_mask >> k) & 1))
                 or (up_upos[k] in FUNCTION_UPOS_IDS and down_upos[k] in FUNCTION_UPOS_IDS)
             )
-            if lex_kb.is_antonym(uc, dc):
+            if lex_kb.is_antonym(uc, dc) and _are_upos_antonym_compatible(up_upos[k], down_upos[k], uc, dc):
                 antonym_positions.add(k)
                 if up_upos[k] in (2, 3) or down_upos[k] in (2, 3) or uc in ("有", "無") or dc in ("有", "無"):
                     antonymous_predicate = True
@@ -917,29 +994,95 @@ def analyze_couplet_relations(
     )
     is_wuqing = False
     wuqing_static_positions: set[int] = set()
-    if allow_wuqing and not is_full_hezhang and not has_correlative_flow and not intra_topo_valid:
+    # Concrete nominal/color/number/direction mask (bits 0..13), excluding generic predicate bits 14..15
+    concrete_wuqing_mask = 0x3FFF
+    span_mismatch = bool(up_spans and down_spans and tuple(up_spans) != tuple(down_spans))
+    has_translit_compound = any(w in (up_text + "|" + down_text) for w in ("白蘭地", "黃梅天"))
+    if (
+        allow_wuqing
+        and not is_full_hezhang
+        and not has_correlative_flow
+        and not intra_topo_valid
+        and (has_translit_compound or span_mismatch)
+    ):
         lit_aligned_count = 0
         static_rescue_positions: set[int] = set()
         for i in range(L):
-            dyn_hit = (int(up_sem_masks[i]) & int(down_sem_masks[i])) != 0
-            u_stat = int(up_sem_masks[i]) | _get_static_char_sem_mask(up_text[i])
-            d_stat = int(down_sem_masks[i]) | _get_static_char_sem_mask(down_text[i])
+            dyn_hit = (int(up_sem_masks[i]) & int(down_sem_masks[i]) & concrete_wuqing_mask) != 0
+            u_stat = (int(up_sem_masks[i]) | _get_static_char_sem_mask(up_text[i])) & concrete_wuqing_mask
+            d_stat = (int(down_sem_masks[i]) | _get_static_char_sem_mask(down_text[i])) & concrete_wuqing_mask
             stat_hit = (u_stat & d_stat) != 0
             if not dyn_hit and stat_hit:
                 static_rescue_positions.add(i)
             if dyn_hit or stat_hit or (i in borrow_pos_set) or (i in antonym_positions):
                 lit_aligned_count += 1
 
-        span_mismatch = bool(up_spans and down_spans and tuple(up_spans) != tuple(down_spans))
-        has_translit_compound = any(w in (up_text + "|" + down_text) for w in ("白蘭地", "黃梅天"))
         has_orthog_cos = ccpoem_cos is not None and ccpoem_cos < 0.22
-        if lit_aligned_count >= L - 1 and (
-            has_translit_compound
-            or len(static_rescue_positions) >= 2
-            or (span_mismatch and has_orthog_cos)
+        # Count mismatches treating literal-rescued concrete noun slots as aligned
+        wq_unrescued_mis = sum(
+            1
+            for i in range(L)
+            if i not in static_rescue_positions
+            and i not in borrow_pos_set
+            and _DEFECT_UPOS_COMPAT[min(11, max(0, int(up_upos[i])))][min(11, max(0, int(down_upos[i])))] < 0.70
+        )
+        if (
+            lit_aligned_count >= L - 1
+            and wq_unrescued_mis <= 1
+            and (
+                has_translit_compound
+                or len(static_rescue_positions) >= 2
+                or (span_mismatch and has_orthog_cos)
+            )
         ):
             is_wuqing = True
             wuqing_static_positions = static_rescue_positions
+
+    u_tail_part = (
+        is_clause_final_particle_tail(up_text[:L], up_upos, up_sem_masks)
+        if up_tail_is_part is None
+        else bool(up_tail_is_part)
+    )
+    d_tail_part = (
+        is_clause_final_particle_tail(down_text[:L], down_upos, down_sem_masks)
+        if down_tail_is_part is None
+        else bool(down_tail_is_part)
+    )
+    tail_part_mismatch = u_tail_part != d_tail_part
+
+    if L > 0:
+        eff_tail_compat = (
+            float(tail_upos_compat)
+            if tail_upos_compat is not None
+            else (
+                0.0
+                if tail_part_mismatch
+                else (
+                    1.0
+                    if (u_tail_part and d_tail_part)
+                    else _DEFECT_UPOS_COMPAT[min(11, max(0, int(up_upos[L - 1])))][
+                        min(11, max(0, int(down_upos[L - 1])))
+                    ]
+                )
+            )
+        )
+    else:
+        eff_tail_compat = 1.0
+
+    if upos_mismatch_cnt is not None:
+        eff_mismatch_cnt = int(upos_mismatch_cnt)
+    else:
+        eff_mismatch_cnt = sum(
+            1
+            for i in range(L)
+            if (i == L - 1 and tail_part_mismatch)
+            or not (
+                _DEFECT_UPOS_COMPAT[min(11, max(0, int(up_upos[i])))][min(11, max(0, int(down_upos[i])))] >= 0.70
+                or (i in borrow_pos_set)
+                or (intra_topo_valid and i in topo_positions)
+                or (i == L - 1 and u_tail_part and d_tail_part)
+            )
+        )
 
     if is_wuqing:
         # Wuqing-dui is exempt from defect penalties & clears antithesis (§1.1, Appendix A)
@@ -948,7 +1091,12 @@ def analyze_couplet_relations(
         styles = [STYLE_WUQING]
         diagnostics.append("无情对：单字静态字面本义逐位严密巧合而整词动态语境迥异，旁路零扣分")
     else:
-        if (closed_Drop_count >= 1 and s_sem < 0.55) or func_content_mismatch >= 3 or p_pianku >= 0.68:
+        if tail_part_mismatch:
+            d_pk = max(0.16, float(dd.get("tail_part_pianku", 0.16)))
+            defects.append(DEFECT_PIANKU)
+            delta_breakdown[DEFECT_PIANKU] = d_pk
+            diagnostics.append(f"偏枯：句尾虚实失称，一联以句末语气助词收束而对句以实词收尾（-{d_pk:.2f}）")
+        elif (closed_Drop_count >= 1 and s_sem < 0.55) or func_content_mismatch >= 3 or p_pianku >= 0.68:
             d_pk = min(0.08, float(dd.get("pianku_max", 0.06)))
             defects.append(DEFECT_PIANKU)
             delta_breakdown[DEFECT_PIANKU] = d_pk
@@ -965,22 +1113,52 @@ def analyze_couplet_relations(
         if has_correlative_flow or p_flow >= 0.52:
             styles.append(STYLE_LIUSHUI)
 
-        # Antithesis style (`反对`) — NEVER awarded if full/suspected Hezhang without true proposition contrast
+        # Antithesis style (`反对`) — NEVER awarded if full/suspected Hezhang or syntactically mismatched without lexical support
         has_strong_antithesis = (
             len(antonym_positions) >= 1
             and s_syn >= 0.45
             and DEFECT_SUSPECT_HEZHANG not in defects
         )
-        if has_strong_antithesis or (p_anti >= 0.55 and DEFECT_SUSPECT_HEZHANG not in defects):
+        model_anti_fallback = (
+            p_anti >= 0.62
+            and eff_mismatch_cnt <= 1
+            and not tail_part_mismatch
+            and not topo_mismatch_detected
+            and DEFECT_SUSPECT_HEZHANG not in defects
+        )
+        if has_strong_antithesis or model_anti_fallback:
             styles.append(STYLE_FANDUI)
             rule_anti_conf = min(1.0, 0.72 + 0.14 * len(antonym_positions)) if antonym_positions else 0.0
             struct_gate = min(1.0, max(0.35, 0.5 * (s_syn + s_sem)))
             raw_anti = max(p_anti, rule_anti_conf) * struct_gate
             bonus_anti = float(min(1.0, max(0.15, raw_anti)))
 
-        # Primary structural grade (`工对` vs `宽对`) — broken repetition topology or VO/NP construct split cannot be `工对`
+        # Primary structural grade (`工对` vs `宽对`) — strict 3-gate rule:
+        # (1) zero hard defects (incl. cross-pos repeat, topo mismatch, pianku);
+        # (2) tail modal particle parity & no VO/NP construct split;
+        # (3) <= 1 UPOS mismatch and compatible tail UPOS (`>= 0.65` or borrow).
         eff_sem = min(1.0, s_sem + (0.15 if borrow_pos_set else 0.0))
-        can_be_gongdui = not topo_mismatch_detected and not construct_mismatch and not same_pos_collisions
+        hard_gongdui_defects = (
+            DEFECT_FULL_HEZHANG,
+            DEFECT_PARTIAL_YIZHONG,
+            DEFECT_SAME_POS_REPEAT,
+            DEFECT_CROSS_POS_REPEAT,
+            DEFECT_PIANKU,
+            DEFECT_TOPO_MISMATCH,
+        )
+        tail_compat_ok = not tail_part_mismatch and (
+            eff_tail_compat >= 0.65
+            or ((L - 1) in borrow_pos_set)
+            or (u_tail_part and d_tail_part)
+        )
+        can_be_gongdui = (
+            not any(d in defects for d in hard_gongdui_defects)
+            and not topo_mismatch_detected
+            and not construct_mismatch
+            and not same_pos_collisions
+            and eff_mismatch_cnt <= 1
+            and tail_compat_ok
+        )
         if can_be_gongdui and s_syn >= 0.70 and eff_sem >= 0.66:
             styles.insert(0, STYLE_GONGDUI)
         elif s_syn >= 0.48 and eff_sem >= 0.34:
