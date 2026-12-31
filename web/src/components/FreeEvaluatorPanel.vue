@@ -32,13 +32,26 @@ const emit = defineEmits<{
   saveToBasket: [candidate: ScoredCandidate, score: number]
 }>()
 
+type EvalTrigger = 'submit' | 'swap' | 'preset' | 'seed'
+
 const upInput = ref('')
 const downInput = ref('')
 const loading = ref(false)
 const clientError = ref<string | null>(null)
 const serverError = ref<string | null>(null)
 const result = ref<ExplainResponse | null>(null)
+const refreshedHintKind = ref<'none' | 'initial' | 'refreshed'>('none')
+const pulsePhase = ref<0 | 1 | 2>(0)
+let suppressInputWatch = false
 let explainAbort: AbortController | null = null
+
+const MIN_EVAL_TRANSITION_MS = 170
+
+watch([upInput, downInput], () => {
+  if (!suppressInputWatch) {
+    refreshedHintKind.value = 'none'
+  }
+})
 
 const liveValidation = computed(() => {
   if (!upInput.value.trim() && !downInput.value.trim()) return null
@@ -47,11 +60,12 @@ const liveValidation = computed(() => {
   return check.error
 })
 
-async function runEvaluation(): Promise<void> {
+async function runEvaluation(trigger: EvalTrigger = 'submit'): Promise<void> {
   clientError.value = null
   serverError.value = null
   const check = validateCoupletPairInput(upInput.value, downInput.value, props.script)
   if (!check.valid) {
+    refreshedHintKind.value = 'none'
     clientError.value = check.error
     return
   }
@@ -61,12 +75,28 @@ async function runEvaluation(): Promise<void> {
   }
   const controller = new AbortController()
   explainAbort = controller
+  const hadPreviousResult = result.value !== null
+  const startedAt = performance.now()
+  refreshedHintKind.value = 'none'
   loading.value = true
 
   try {
     const res = await fetchExplain(check.up, check.down, controller.signal)
+    const elapsed = performance.now() - startedAt
+    if (elapsed < MIN_EVAL_TRANSITION_MS && !controller.signal.aborted) {
+      await new Promise<void>((resolve) =>
+        setTimeout(resolve, MIN_EVAL_TRANSITION_MS - elapsed)
+      )
+    }
     if (!controller.signal.aborted) {
       result.value = res
+      pulsePhase.value = pulsePhase.value === 1 ? 2 : 1
+      if (trigger === 'submit' || trigger === 'swap') {
+        refreshedHintKind.value =
+          hadPreviousResult || trigger === 'swap' ? 'refreshed' : 'initial'
+      } else {
+        refreshedHintKind.value = 'none'
+      }
     }
   } catch (err) {
     if (controller.signal.aborted) return
@@ -81,17 +111,21 @@ async function runEvaluation(): Promise<void> {
 }
 
 function applyPreset(up: string, down: string): void {
+  suppressInputWatch = true
   upInput.value = up
   downInput.value = down
-  void runEvaluation()
+  suppressInputWatch = false
+  void runEvaluation('preset')
 }
 
 function swapLines(): void {
+  suppressInputWatch = true
   const tmp = upInput.value
   upInput.value = downInput.value
   downInput.value = tmp
+  suppressInputWatch = false
   if (upInput.value.trim() && downInput.value.trim()) {
-    void runEvaluation()
+    void runEvaluation('swap')
   }
 }
 
@@ -99,9 +133,11 @@ watch(
   () => props.seedPair?.nonce,
   () => {
     if (props.seedPair && props.seedPair.up && props.seedPair.down) {
+      suppressInputWatch = true
       upInput.value = props.seedPair.up
       downInput.value = props.seedPair.down
-      void runEvaluation()
+      suppressInputWatch = false
+      void runEvaluation('seed')
     }
   }
 )
@@ -109,6 +145,52 @@ watch(
 const formula = computed(() => {
   if (!result.value) return null
   return computeFormulaTerms(result.value, props.alpha, props.wt, props.wd, props.wb)
+})
+
+const isRolesReversed = computed<boolean>(() => {
+  const r = result.value
+  if (!r || r.tail_tone_valid) return false
+  if (r.roles_reversed) return true
+  if (r.tail_diagnostic && /反置|互換|互换|颠倒|顛倒/.test(r.tail_diagnostic)) {
+    return true
+  }
+  if (r.diagnostics?.some((d) => /反置|互換|互换|颠倒|顛倒/.test(d))) {
+    return true
+  }
+  return false
+})
+
+const reversedCalloutText = computed(() => {
+  const r = result.value
+  if (!r || !isRolesReversed.value) return ''
+  const upChars = r.up_profile?.chars || []
+  const dnChars = r.down_profile?.chars || []
+  const upTail = upChars.length > 0 ? upChars[upChars.length - 1] : null
+  const dnTail = dnChars.length > 0 ? dnChars[dnChars.length - 1] : null
+  const upCh = upTail ? (props.script === 'trad' ? upTail.char_trad : upTail.char_simp) : ''
+  const dnCh = dnTail ? (props.script === 'trad' ? dnTail.char_trad : dnTail.char_simp) : ''
+  if (upCh && dnCh) {
+    return uiText(
+      `上下聯平仄倒置：當前上聯末字「${upCh}」為平聲、下聯末字「${dnCh}」為仄聲，與近體「上仄下平」定格相反，致契合評分大幅折損。`,
+      `上下联平仄倒置：当前上联末字“${upCh}”为平声、下联末字“${dnCh}”为仄声，与近体“上仄下平”定格相反，致契合评分大幅折损。`,
+      props.script
+    )
+  }
+  return uiText(
+    '上下聯平仄倒置：當前上聯末字為平聲、下聯末字為仄聲，與近體「上仄下平」定格相反，致契合評分大幅折損。',
+    '上下联平仄倒置：当前上联末字为平声、下联末字为仄声，与近体“上仄下平”定格相反，致契合评分大幅折损。',
+    props.script
+  )
+})
+
+const refreshedHintText = computed(() => {
+  if (refreshedHintKind.value === 'refreshed') {
+    return uiText('✓ 已重新品評此聯', '✓ 已重新品评此联', props.script)
+  }
+  if (refreshedHintKind.value === 'initial') {
+    return uiText('✓ 已品評此聯', '✓ 已品评此联', props.script)
+  }
+  return ''
 })
 
 const tailBannerText = computed(() => {
@@ -132,11 +214,22 @@ const deduplicatedDiagnostics = computed<string[]>(() => {
   if (!r || !r.diagnostics || r.diagnostics.length === 0) return []
   const tailRaw = (r.tail_diagnostic || '').trim()
   const banner = tailBannerText.value
+  const hasTailAlert = !r.tail_tone_valid && Boolean(isRolesReversed.value || banner)
   const seen = new Set<string>()
   if (banner) seen.add(banner)
   const out: string[] = []
   for (const raw of r.diagnostics) {
-    if (tailRaw && raw.trim() === tailRaw) continue
+    const trimmed = raw.trim()
+    if (tailRaw && trimmed === tailRaw) continue
+    if (
+      hasTailAlert &&
+      (trimmed.includes('失对') ||
+        trimmed.includes('失對') ||
+        trimmed.includes('同平仄尾') ||
+        /反置|互換|互换|颠倒|顛倒/.test(trimmed))
+    ) {
+      continue
+    }
     const humanized = humanizeDiagnostic(raw, props.script)
     if (humanized && !seen.has(humanized)) {
       seen.add(humanized)
@@ -170,7 +263,7 @@ function relationBadgeClass(tag: string): string {
         </button>
       </h3>
 
-      <form @submit.prevent="runEvaluation">
+      <form @submit.prevent="runEvaluation('submit')">
         <div style="display: flex; flex-direction: column; gap: 8px">
           <div>
             <label
@@ -261,7 +354,15 @@ function relationBadgeClass(tag: string): string {
 
     <!-- Evaluation Result -->
     <template v-if="result && formula">
-      <div class="panel-box" data-testid="explain-result-box">
+      <div
+        class="panel-box explain-result-panel"
+        :class="{
+          'explain-pulse-a': pulsePhase === 1,
+          'explain-pulse-b': pulsePhase === 2,
+          'is-evaluating': loading,
+        }"
+        data-testid="explain-result-box"
+      >
         <div class="card-top-row">
           <div class="rank-score-group">
             <span style="font-size: 0.8rem; font-weight: 700">
@@ -269,6 +370,14 @@ function relationBadgeClass(tag: string): string {
             </span>
             <span class="total-score-pill" data-testid="explain-total-score">
               {{ formatScorePoints(formula.score) }} {{ uiText('分', '分', script) }}
+            </span>
+            <span
+              v-if="refreshedHintText"
+              class="explain-refreshed-pill"
+              role="status"
+              data-testid="explain-refreshed-hint"
+            >
+              {{ refreshedHintText }}
             </span>
           </div>
 
@@ -300,9 +409,31 @@ function relationBadgeClass(tag: string): string {
           </div>
         </div>
 
-        <!-- Single Deduplicated Tail Tone Alert -->
+        <!-- Single Deduplicated Tail Tone Alert / Reversed-Role Swap Guidance -->
         <div
-          v-if="tailBannerText"
+          v-if="isRolesReversed"
+          class="reversed-role-callout"
+          role="status"
+          data-testid="explain-tail-diagnostic"
+        >
+          <div class="reversed-role-body">
+            <span class="poetic-badge badge-defect">
+              {{ uiText('平仄倒置', '平仄倒置', script) }}
+            </span>
+            <span>{{ reversedCalloutText }}</span>
+          </div>
+          <button
+            type="button"
+            class="swap-reeval-btn"
+            :disabled="loading"
+            data-testid="explain-swap-reeval-btn"
+            @click="swapLines"
+          >
+            {{ uiText('⇄ 互換上下聯重評', '⇄ 互换上下联重评', script) }}
+          </button>
+        </div>
+        <div
+          v-else-if="tailBannerText"
           class="validation-msg"
           style="margin-bottom: 9px"
           data-testid="explain-tail-diagnostic"

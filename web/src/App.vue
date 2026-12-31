@@ -18,6 +18,7 @@ import type {
   RightTab,
   ScoredCandidate,
   ScriptMode,
+  SearchHistoryItem,
   ThemeMode,
   TierId,
   TopoSummary,
@@ -42,12 +43,15 @@ import {
   formatTierLabel,
   formatTierTitle,
   isFullHezhang,
+  loadSearchHistoryFromStorage,
   matchesDynastyFilter,
   normalizeDynastyLabel,
   rerankCandidatesInMemory,
+  saveSearchHistoryToStorage,
   SEARCH_PRESETS,
   toneCharLabel,
   uiText,
+  upsertSearchHistoryItem,
   validateVerseInput,
 } from './utils/poetics'
 
@@ -137,9 +141,10 @@ const selectedLineId = ref<number | null>(null)
 const explainSeedPair = ref<{ up: string; down: string; nonce: number } | null>(null)
 const serverStats = shallowRef<HealthzResponse | null>(null)
 
-// Basket State
+// Basket & Persistent Search History State
 const basketItems = ref<BasketItem[]>(loadBasketFromStorage())
 const basketIdSet = computed(() => new Set(basketItems.value.map((b) => b.id)))
+const searchHistory = ref<SearchHistoryItem[]>(loadSearchHistoryFromStorage())
 
 watch(
   basketItems,
@@ -246,6 +251,16 @@ async function executeSearch(
           if (controller.signal.aborted) return
           profileData.value = ev
           streamStage.value = 'profile'
+          const normTrad = (ev.text_trad || ev.norm_text || cleanedQuery).trim()
+          const normSimp = (ev.text_simp || normTrad).trim()
+          if (normTrad) {
+            searchHistory.value = upsertSearchHistoryItem(searchHistory.value, {
+              raw: cleanedQuery,
+              normTrad,
+              normSimp: normSimp || normTrad,
+            })
+            saveSearchHistoryToStorage(searchHistory.value)
+          }
         },
         onRecall(ev) {
           if (controller.signal.aborted) return
@@ -350,6 +365,21 @@ function applySearchPreset(verse: string): void {
   showDismissedList.value = false
   feedbackSummary.value = null
   void executeSearch(verse, false, { strictTopo: false })
+}
+
+function applySearchHistory(item: SearchHistoryItem): void {
+  const verse = script.value === 'trad' ? item.normTrad : item.normSimp
+  applySearchPreset(verse)
+}
+
+function removeSearchHistoryItem(normTrad: string): void {
+  searchHistory.value = searchHistory.value.filter((it) => it.normTrad !== normTrad)
+  saveSearchHistoryToStorage(searchHistory.value)
+}
+
+function clearSearchHistory(): void {
+  searchHistory.value = []
+  saveSearchHistoryToStorage([])
 }
 
 async function handleToggleStrictTopo(): Promise<void> {
@@ -831,6 +861,61 @@ onBeforeUnmount(() => {
             >
               {{ script === 'trad' ? preset.queryTrad : preset.querySimp }}
             </button>
+          </div>
+
+          <!-- Persistent Recent Search History Strip -->
+          <div
+            v-if="searchHistory.length > 0"
+            class="search-history-bar"
+            data-testid="search-history-bar"
+          >
+            <div class="search-history-header">
+              <span class="search-history-title">
+                {{ uiText('最近尋對', '最近寻对', script) }}
+              </span>
+              <button
+                type="button"
+                class="history-clear-btn"
+                data-testid="clear-search-history-btn"
+                @click="clearSearchHistory"
+              >
+                {{ uiText('清空記錄', '清空记录', script) }}
+              </button>
+            </div>
+            <div
+              class="history-pill-list"
+              :aria-label="uiText('最近尋對記錄', '最近寻对记录', script)"
+            >
+              <div
+                v-for="item in searchHistory"
+                :key="item.normTrad"
+                class="history-pill-chip"
+              >
+                <button
+                  type="button"
+                  class="history-pill-main"
+                  :title="script === 'trad' ? item.normTrad : item.normSimp"
+                  data-testid="search-history-pill"
+                  @click="applySearchHistory(item)"
+                >
+                  {{ script === 'trad' ? item.normTrad : item.normSimp }}
+                </button>
+                <button
+                  type="button"
+                  class="history-pill-remove"
+                  :aria-label="
+                    script === 'trad'
+                      ? `移除記錄：${item.normTrad}`
+                      : `移除记录：${item.normSimp}`
+                  "
+                  :title="uiText('移除此條記錄', '移除此条记录', script)"
+                  data-testid="remove-search-history-pill"
+                  @click.stop="removeSearchHistoryItem(item.normTrad)"
+                >
+                  ×
+                </button>
+              </div>
+            </div>
           </div>
         </section>
 

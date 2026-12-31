@@ -23,12 +23,14 @@ from __future__ import annotations
 import asyncio
 import copy
 import ctypes
+from dataclasses import replace as dc_replace
 import gc
 import inspect
 import json
 import logging
 import os
 import resource
+import sqlite3
 import sys
 import threading
 import time
@@ -95,6 +97,7 @@ from cento.server.schemas import (
 )
 from cento.server.feedback import FeedbackStore, compile_feedback_spec
 from cento.server.store import (
+    borrow_connection,
     fetch_corpus_counts,
     fetch_line_meta,
     fetch_lines_meta,
@@ -112,6 +115,128 @@ DEFAULT_RERANK_CONCURRENCY: int = 2
 DEFAULT_RERANK_TIMEOUT_SEC: float = 1.5
 _RERANK_MICRO_BATCH: int = 32
 
+# Classical orthographic & `s2t` round-trip glyph variants in `corpus.sqlite` (`idx_lines_norm_text`).
+# Applied ONLY when neither exact `raw_query` nor `prof.norm_text` matches an in-corpus verse line.
+_CORPUS_VARIANT_MAP: dict[str, tuple[str, ...]] = {
+    "煙": ("烟",),
+    "烟": ("煙",),
+    "里": ("裏", "裡"),
+    "裏": ("里", "裡"),
+    "裡": ("裏", "里"),
+    "閒": ("閑",),
+    "閑": ("閒",),
+    "峯": ("峰",),
+    "峰": ("峯",),
+    "巖": ("岩",),
+    "岩": ("巖",),
+    "溪": ("谿",),
+    "谿": ("溪",),
+    "妝": ("粧",),
+    "粧": ("妝",),
+    "卻": ("却",),
+    "却": ("卻",),
+    "遊": ("游",),
+    "游": ("遊",),
+    "荊": ("荆",),
+    "荆": ("荊",),
+    "嘆": ("歎",),
+    "歎": ("嘆",),
+    "跡": ("迹",),
+    "迹": ("跡",),
+    "腳": ("脚",),
+    "脚": ("腳",),
+    "飢": ("饑",),
+    "饑": ("飢",),
+    "迴": ("回",),
+    "回": ("迴",),
+    "才": ("纔",),
+    "纔": ("才",),
+    "牀": ("床",),
+    "床": ("牀",),
+    "瑤": ("瑶",),
+    "瑶": ("瑤",),
+    "彩": ("綵",),
+    "綵": ("彩",),
+    "徑": ("逕",),
+    "逕": ("徑",),
+    "樑": ("梁",),
+    "杯": ("盃",),
+    "盃": ("杯",),
+    "沾": ("霑",),
+    "霑": ("沾",),
+    "採": ("采",),
+    "采": ("採",),
+    "淨": ("凈",),
+    "凈": ("淨",),
+    "棲": ("栖",),
+    "栖": ("棲",),
+    "雕": ("彫",),
+    "彫": ("雕",),
+    "修": ("脩",),
+    "脩": ("修",),
+    "決": ("决",),
+    "决": ("決",),
+    "逾": ("踰",),
+    "踰": ("逾",),
+    "嶽": ("岳",),
+    "岳": ("嶽",),
+    "潛": ("潜",),
+    "潜": ("潛",),
+    "絃": ("弦",),
+    "弦": ("絃",),
+    "昇": ("升",),
+    "升": ("昇",),
+    "鬥": ("斗",),
+    "雲": ("云",),
+    "佔": ("占",),
+    "發": ("髮",),
+    "鍾": ("鐘",),
+    "徵": ("征",),
+    "干": ("乾",),
+    "幹": ("乾",),
+    "餘": ("余",),
+    "於": ("于",),
+    "系": ("繫",),
+    "並": ("并", "併"),
+    "幾": ("几",),
+    "須": ("鬚",),
+    "卷": ("捲",),
+    "臺": ("台",),
+    "邨": ("村",),
+    "村": ("邨",),
+    "牕": ("窗",),
+    "窗": ("牕",),
+    "堦": ("階",),
+    "階": ("堦",),
+    "舩": ("船",),
+    "船": ("舩",),
+    "鴈": ("雁",),
+    "雁": ("鴈",),
+    "鷄": ("雞",),
+    "雞": ("鷄",),
+    "涙": ("淚",),
+    "淚": ("涙",),
+    "鈎": ("鉤",),
+    "鉤": ("鈎",),
+    "棹": ("櫂",),
+    "櫂": ("棹",),
+}
+
+
+def _expand_corpus_glyph_variants(norm_text: str, max_variants: int = 32) -> list[str]:
+    """Generate bounded (`<= max_variants`) classical glyph variants for indexed B-tree `IN (...)` lookup."""
+    if not norm_text or not any(ch in _CORPUS_VARIANT_MAP for ch in norm_text):
+        return []
+    prefixes: list[str] = [""]
+    for ch in norm_text:
+        alts = _CORPUS_VARIANT_MAP.get(ch)
+        if alts and len(prefixes) * (1 + len(alts)) <= max_variants:
+            choices = (ch, *alts)
+            prefixes = [p + c for p in prefixes for c in choices]
+        else:
+            prefixes = [p + ch for p in prefixes]
+    return [cand for cand in prefixes if cand != norm_text]
+
 
 def default_intra_op_threads() -> int:
     """Compute aligned ONNX Runtime intra-op thread count (`max(1, cores // 2)`)."""
@@ -126,6 +251,7 @@ def build_ort_session_options(intra_op_num_threads: int | None = None) -> ort.Se
     opts.inter_op_num_threads = 1
     opts.enable_cpu_mem_arena = False
     opts.enable_mem_pattern = False
+    opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     return opts
 
@@ -790,6 +916,10 @@ class CentoEngine:
         lean_tagger.pad_id = int(meta["pad_token_id"])
         lean_tagger.vocab = {str(k): int(v) for k, v in meta["vocab"].items()}
         lean_tagger.id2label = {int(k): str(v) for k, v in meta["id2label"].items()}
+        lean_tagger._mask_cache = {
+            7: np.ones((1, 7), dtype=np.int64),
+            9: np.ones((1, 9), dtype=np.int64),
+        }
         lean_tagger.session = ort.InferenceSession(
             str(onnx_path),
             sess_options=build_ort_session_options(self.intra_op_threads),
@@ -863,8 +993,207 @@ class CentoEngine:
         self._reranker_unavailable_reason = reason
 
     # ------------------------------------------------------------------
-    # Profiling (with 50,000-entry LRUCache)
+    # Profiling (with 50,000-entry LRUCache & Canonical Bucket Sync)
     # ------------------------------------------------------------------
+
+    def _lookup_corpus_line(self, norm_text: str, raw_query: str = "") -> tuple[int, str] | None:
+        """Lookup earliest contiguous `(line_id, db_norm_text)` via `idx_lines_norm_text`.
+
+        Checks exact `raw_query` first (e.g. `烟波回想洞庭山` sent from search card), then `norm_text`,
+        and finally bounded classical `s2t` glyph variants (`煙->烟`, `里->裏/裡`, `閒<->閑`, etc.).
+        """
+        raw_clean = raw_query.strip() if raw_query else ""
+        if (not norm_text and not raw_clean) or not self.db_path.is_file():
+            return None
+        try:
+            with borrow_connection(self.db_path) as conn:
+                probes = (raw_clean, norm_text) if (raw_clean and raw_clean != norm_text) else (norm_text,)
+                for probe in probes:
+                    if not probe:
+                        continue
+                    row = conn.execute(
+                        "SELECT line_id, norm_text FROM lines WHERE norm_text = ? ORDER BY line_id ASC LIMIT 1",
+                        (probe,),
+                    ).fetchone()
+                    if row is not None:
+                        return int(row[0]), str(row[1])
+
+                variants = _expand_corpus_glyph_variants(norm_text) if norm_text else []
+                if variants:
+                    placeholders = ",".join("?" for _ in variants)
+                    row = conn.execute(
+                        f"SELECT line_id, norm_text FROM lines WHERE norm_text IN ({placeholders}) ORDER BY line_id ASC LIMIT 1",
+                        tuple(variants),
+                    ).fetchone()
+                    if row is not None:
+                        return int(row[0]), str(row[1])
+        except sqlite3.Error as exc:
+            logger.warning("SQLite canonical line_id lookup failed for %r: %s", norm_text or raw_clean, exc)
+            return None
+        return None
+
+    def _lookup_corpus_line_id(self, norm_text: str, raw_query: str = "") -> int | None:
+        """Lookup earliest contiguous `line_id` for `norm_text` / `raw_query` via `idx_lines_norm_text`."""
+        found = self._lookup_corpus_line(norm_text, raw_query=raw_query)
+        return found[0] if found is not None else None
+
+    def _reconstruct_single_sq8_vec(self, bucket_name: str, line_id: int) -> np.ndarray | None:
+        """Reconstruct 512d SQ8 vector from `bucket_name` in O(log N) (`<0.01ms`, zero C++/ONNX calls)."""
+        scanners = getattr(self._retriever, "scanners", None)
+        faiss_map = getattr(self._retriever, "faiss_indexes", None)
+        if not isinstance(scanners, dict) or not isinstance(faiss_map, dict):
+            return None
+        sc = scanners.get(bucket_name)
+        fi = faiss_map.get(bucket_name)
+        if sc is None or fi is None or sc.size == 0 or fi.ntotal != sc.size:
+            return None
+        vmin = getattr(fi, "_vmin", None)
+        vdiff = getattr(fi, "_vdiff", None)
+        slices = getattr(fi, "_codes_slices", None)
+        bounds = getattr(fi, "_shard_bounds", None)
+        if vmin is None or vdiff is None or not slices or bounds is None:
+            return None
+        lid_col = sc.records["line_id"]
+        b_pos = int(np.searchsorted(lid_col, np.int32(line_id)))
+        if b_pos >= sc.size or int(lid_col[b_pos]) != line_id:
+            return None
+        sh = int(np.searchsorted(bounds, b_pos, side="right") - 1)
+        code_u8 = slices[sh][b_pos - int(bounds[sh])].astype(np.float32)
+        return (vmin + ((code_u8 + np.float32(0.5)) / np.float32(255.0)) * vdiff).astype(np.float32)
+
+    def _sync_canonical_bucket_profile(self, prof_obj: Any, raw_query: str = "") -> Any:
+        """Align online `LineProfile` features & canonical glyph with 32B bucket records for in-corpus lines.
+
+        Eliminates both `s2t` variant glyph drift (`烟波回想洞庭山` vs `煙波回想洞庭山`, `個裏` vs `個里`)
+        and subtle batch-vs-online UPOS edge flips so `/api/search` and `/api/explain` stay `<1e-4` identical.
+        """
+        scanners = getattr(self._retriever, "scanners", None)
+        if not isinstance(scanners, dict) or not self.db_path.is_file():
+            return prof_obj
+        from cento.profile.profiler import LineProfile, compute_intra_topo
+
+        if not isinstance(prof_obj, LineProfile):
+            return prof_obj
+
+        norm_text = prof_obj.norm_text
+        L = prof_obj.length
+        if L not in (5, 7) or not norm_text:
+            return prof_obj
+
+        found = self._lookup_corpus_line(norm_text, raw_query=raw_query)
+        if found is None:
+            return prof_obj
+        lid, db_norm_text = found
+        canonical_norm = db_norm_text if len(db_norm_text) == L else norm_text
+        tail_tb = int(prof_obj.tone_bits[-1]) if prof_obj.tone_bits else 3
+        pref_buckets = (f"{L}_P", f"{L}_Z") if (tail_tb & TONE_BIT_P) else (f"{L}_Z", f"{L}_P")
+
+        from cento.profile.upos import CANONICAL_RHYTHMS, derive_poetic_spans_and_rhythm
+        from cento.recall.buckets import unpack_record_profile
+
+        for b_name in pref_buckets:
+            sc = scanners.get(b_name)
+            if sc is None or sc.size == 0:
+                continue
+            lid_col = sc.records["line_id"]
+            pos = int(np.searchsorted(lid_col, np.int32(lid)))
+            if pos >= sc.size or int(lid_col[pos]) != lid:
+                continue
+            unp = unpack_record_profile(sc.records[pos], length=L)
+            unp_tbits = tuple(int(x) for x in unp["tone_bits"])
+            t_bits = (
+                (unp_tbits[:-1] + (int(prof_obj.tone_bits[-1]),))
+                if getattr(prof_obj, "role_flipped", False) and prof_obj.tone_bits
+                else unp_tbits
+            )
+            c_upos = tuple(int(x) for x in unp["coarse_upos"])
+            s_masks = tuple(int(x) for x in unp["sem_masks"])
+            f_mask = int(unp["func_mask"])
+            has_neg = bool(unp["has_neg_polarity"])
+            rhy_id = int(unp["rhythm_id"])
+            topo_id = int(unp["intra_topo_id"])
+
+            if (
+                canonical_norm == prof_obj.norm_text
+                and t_bits == prof_obj.tone_bits
+                and c_upos == prof_obj.coarse_upos
+                and s_masks == prof_obj.sem_masks
+                and f_mask == prof_obj.func_mask
+                and has_neg == prof_obj.has_neg_polarity
+                and rhy_id == prof_obj.rhythm_id
+                and topo_id == prof_obj.intra_topo_id
+            ):
+                return prof_obj
+
+            w_spans = prof_obj.word_spans
+            rhy_str = prof_obj.rhythm_str
+            if 0 <= rhy_id < len(CANONICAL_RHYTHMS):
+                cand_rhy = CANONICAL_RHYTHMS[rhy_id]
+                parts = [int(p) for p in cand_rhy.split("-")]
+                if sum(parts) == L:
+                    rhy_str = cand_rhy
+                    cur = 0
+                    sp_list: list[tuple[int, int]] = []
+                    for step in parts:
+                        sp_list.append((cur, cur + step))
+                        cur += step
+                    w_spans = tuple(sp_list)
+            else:
+                synth_fine = [COARSE_UPOS[min(11, max(0, u))] for u in c_upos]
+                w_spans, rhy_str, _ = derive_poetic_spans_and_rhythm(canonical_norm, synth_fine, c_upos)
+
+            topo_pat = (
+                compute_intra_topo(canonical_norm)[0]
+                if canonical_norm != prof_obj.norm_text
+                else prof_obj.intra_topo_pattern
+            )
+            new_simp = t2s(canonical_norm) if canonical_norm != prof_obj.norm_text else prof_obj.text_simp
+
+            new_chars = []
+            for i, ch_p in enumerate(prof_obj.chars):
+                ch_trad = canonical_norm[i]
+                ch_simp = t2s(ch_trad) if ch_trad != ch_p.char_trad else ch_p.char_simp
+                tb_i = t_bits[i]
+                t_code, t_sym = _tone_from_any(None, tb_i)
+                u_id = min(11, max(0, c_upos[i]))
+                sm = s_masks[i]
+                sem_t, sem_s = _decode_sem_classes(sm)
+                new_chars.append(
+                    dc_replace(
+                        ch_p,
+                        char_trad=ch_trad,
+                        char_simp=ch_simp,
+                        tone=t_code,  # type: ignore[arg-type]
+                        tone_bits=tb_i,
+                        tone_symbol=t_sym,  # type: ignore[arg-type]
+                        upos=COARSE_UPOS[u_id],
+                        upos_id=u_id,
+                        upos_label_trad=COARSE_UPOS_LABELS_TRAD[u_id],
+                        upos_label_simp=COARSE_UPOS_LABELS_SIMP[u_id],
+                        is_function=bool((f_mask >> i) & 1),
+                        sem_mask=sm,
+                        sem_classes=sem_t,
+                        sem_classes_simp=sem_s,
+                    )
+                )
+
+            return dc_replace(
+                prof_obj,
+                norm_text=canonical_norm,
+                text_simp=new_simp,
+                tone_bits=t_bits,
+                coarse_upos=c_upos,
+                sem_masks=s_masks,
+                func_mask=f_mask,
+                has_neg_polarity=has_neg,
+                rhythm_id=rhy_id,
+                rhythm_str=rhy_str,
+                word_spans=w_spans,
+                intra_topo_id=topo_id,
+                intra_topo_pattern=topo_pat,
+                chars=tuple(new_chars),
+            )
+        return prof_obj
 
     def _profile_sync(self, clean_query: str, flip_role: bool = False) -> tuple[Any, ProfileEventDict]:
         cache_key = (clean_query, bool(flip_role))
@@ -883,6 +1212,7 @@ class CentoEngine:
             if flip_role and self._profiler_accepts_force_tone:
                 opp = TONE_PING if getattr(prof_obj, "inferred_role", "up") == "up" else TONE_ZE
                 prof_obj = self._profiler.profile_line(clean_query, force_tail_tone=opp)
+        prof_obj = self._sync_canonical_bucket_profile(prof_obj, raw_query=clean_query)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
         event_dict = serialize_line_profile(
@@ -956,7 +1286,11 @@ class CentoEngine:
                 o_cos = 0.0
                 if getattr(self._retriever, "ccpoem_encoder", None) is not None:
                     try:
-                        o_cos = float(self._retriever.compute_pair_cosine(q_prof, o_prof))
+                        if cand_role == "down":
+                            c_opt = self._compute_pair_cosine_sync(q_prof, o_prof)
+                        else:
+                            c_opt = self._compute_pair_cosine_sync(o_prof, q_prof)
+                        o_cos = float(c_opt) if c_opt is not None else 0.0
                     except (ValueError, RuntimeError) as exc:
                         logger.warning("Channel O pair cosine failed for line_id=%d: %s", olid, exc)
                         o_cos = 0.0
@@ -982,6 +1316,34 @@ class CentoEngine:
         for ec in enriched:
             ec.is_origin_couplet = ec.line_id in origin_partner_lids
             ec.is_same_poem = (ec.poem_id in same_poem_ids) or ec.is_origin_couplet
+
+        # Align `ccpoem_cos` symmetrically (`dot(SQ8_Z(up), SQ8_P(down))`) when query itself resides in corpus
+        # so `search(up)->down`, `search(down)->up`, and cold-cache `explain(up, down)` share 100% identical inputs!
+        if (
+            enriched
+            and q_norm
+            and getattr(self._retriever, "ccpoem_encoder", None) is not None
+            and isinstance(getattr(self._retriever, "faiss_indexes", None), dict)
+        ):
+            L_q = int(getattr(q_prof, "length", len(q_norm)))
+            own_bucket = f"{L_q}_Z" if q_role == "up" else f"{L_q}_P"
+            target_b = f"{L_q}_P" if q_role == "up" else f"{L_q}_Z"
+            q_lid = self._lookup_corpus_line_id(q_norm)
+            q_sq8 = self._reconstruct_single_sq8_vec(own_bucket, q_lid) if q_lid is not None else None
+            fi_tgt = self._retriever.faiss_indexes.get(target_b)
+            sc_tgt = self._retriever.scanners.get(target_b)
+            if q_sq8 is not None and fi_tgt is not None and sc_tgt is not None and sc_tgt.size > 0:
+                lid_col_tgt = sc_tgt.records["line_id"]
+                cand_lids = np.array([ec.line_id for ec in enriched], dtype=np.int32)
+                b_positions = np.searchsorted(lid_col_tgt, cand_lids)
+                in_b = np.minimum(b_positions, sc_tgt.size - 1)
+                valid_b = (b_positions < sc_tgt.size) & (lid_col_tgt[in_b] == cand_lids)
+                if np.any(valid_b):
+                    valid_indices = np.flatnonzero(valid_b)
+                    sym_cos = fi_tgt.reconstruct_cosines(q_sq8, b_positions[valid_indices].tolist())
+                    for idx_valid, c_val in zip(valid_indices.tolist(), sym_cos.tolist()):
+                        enriched[idx_valid].ccpoem_cos = round(float(c_val), 6)
+
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
         preview_top10: list[RecallPreviewItemDict] = []
@@ -1471,6 +1833,25 @@ class CentoEngine:
     def _compute_pair_cosine_sync(self, up_prof: Any, down_prof: Any) -> float | None:
         if getattr(self._retriever, "ccpoem_encoder", True) is None:
             return None
+        u_txt = str(getattr(up_prof, "norm_text", "") or getattr(up_prof, "text_trad", ""))
+        d_txt = str(getattr(down_prof, "norm_text", "") or getattr(down_prof, "text_trad", ""))
+        L = len(u_txt)
+        if L in (5, 7) and len(d_txt) == L and isinstance(getattr(self._retriever, "faiss_indexes", None), dict):
+            u_lid = self._lookup_corpus_line_id(u_txt)
+            d_lid = self._lookup_corpus_line_id(d_txt)
+            u_sq8 = self._reconstruct_single_sq8_vec(f"{L}_Z", u_lid) if u_lid is not None else None
+            d_sq8 = self._reconstruct_single_sq8_vec(f"{L}_P", d_lid) if d_lid is not None else None
+            enc_fn = getattr(self._retriever, "encode_ccpoem", None)
+            if u_sq8 is not None and d_sq8 is not None:
+                return round(float(np.clip(np.dot(u_sq8, d_sq8), -1.0, 1.0)), 6)
+            if d_sq8 is not None and callable(enc_fn):
+                u_vec = enc_fn(u_txt)
+                if u_vec is not None:
+                    return round(float(np.clip(np.dot(np.asarray(u_vec, dtype=np.float32).reshape(-1), d_sq8), -1.0, 1.0)), 6)
+            if u_sq8 is not None and callable(enc_fn):
+                d_vec = enc_fn(d_txt)
+                if d_vec is not None:
+                    return round(float(np.clip(np.dot(u_sq8, np.asarray(d_vec, dtype=np.float32).reshape(-1)), -1.0, 1.0)), 6)
         fn = getattr(self._retriever, "compute_pair_cosine", None)
         if callable(fn):
             return float(fn(up_prof, down_prof))
@@ -1545,7 +1926,11 @@ class CentoEngine:
 
         tail_valid_calc, tail_diag_calc = self._check_tail_tones(up_prof, down_prof)
         tail_tone_valid = bool(raw_exp.get("tail_tone_valid", tail_valid_calc)) and tail_valid_calc
+        swapped_valid, _ = self._check_tail_tones(down_prof, up_prof) if not tail_tone_valid else (False, None)
+        roles_reversed = bool(not tail_tone_valid and swapped_valid)
         tail_diagnostic = raw_exp.get("tail_diagnostic") or tail_diag_calc
+        if roles_reversed and (not tail_diagnostic or not any(k in str(tail_diagnostic) for k in ("颠倒", "顛倒", "反置", "互換", "互换"))):
+            tail_diagnostic = "失对/同平仄尾（上下颠倒）：上联末字为平、下联末字为仄，宜互换上下联"
 
         diagnostics: list[str] = [str(d) for d in (raw_exp.get("diagnostics") or [])]
         if not tail_tone_valid:
@@ -1652,6 +2037,7 @@ class CentoEngine:
             "up_profile": up_event,
             "down_profile": down_event,
             "tail_tone_valid": tail_tone_valid,
+            "roles_reversed": roles_reversed,
             "tail_diagnostic": str(tail_diagnostic) if tail_diagnostic else None,
             "diagnostics": diagnostics,
             "score_breakdown": score_breakdown,

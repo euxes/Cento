@@ -876,3 +876,189 @@ def test_live_full_corpus_calibrated_ci_gates_and_dedup() -> None:
         ret.close()
 
 
+def test_issue5_poetic_gates_topo_particle_gongdui_fandui_and_score_cap() -> None:
+    """Comprehensive Issue #5 regression suite for defects, strict Gongdui, particle tails, and <=1.0 score cap."""
+    from cento.constants import (
+        DEFECT_PIANKU,
+        DEFECT_TOPO_MISMATCH,
+        SEM_BIT_ARCHITECTURE,
+        SEM_BIT_DIRECTION_LOC,
+        SEM_BIT_LIT_OFFICE,
+        STYLE_KUANDUI,
+    )
+    from cento.scoring.scorer import _adapt_line, compute_rule_structural_scores
+    from cento.server.schemas import compute_composite_score
+
+    scorer = CoupletScorer()
+
+    # 1. Score cap `<= 1.0` (`100.0 pts`) parity across `compute_bounded_score` and `compute_composite_score`
+    capped_a = compute_bounded_score(
+        s_syn=1.0,
+        s_sem=1.0,
+        topo_bonus=0.14,
+        tier_gamma=1.0,
+        delta_sum=0.0,
+        bonus_anti=1.0,
+    )
+    capped_b = compute_composite_score(1.0, 1.0, 0.14, 1.0, 0.0, 1.0)
+    assert capped_a == 1.0
+    assert capped_b == 1.0
+
+    # 2. Bidirectional `未应重字` on single non-adjacent repeat (`花明月暗籠輕霧 / 烟淡烟濃遠近秋`) in BOTH search & explain
+    up_hua = _mk_line(
+        "花明月暗籠輕霧",
+        (1, 1, 2, 2, 1, 1, 2),
+        (0, 3, 0, 3, 2, 3, 0),
+        (SEM_BIT_FLORA, SEM_BIT_COLOR_LIGHT, SEM_BIT_ASTRONOMY, SEM_BIT_COLOR_LIGHT, 32768, 32768, SEM_BIT_ASTRONOMY),
+        role="up",
+    )
+    dn_yan = _mk_line(
+        "烟淡烟濃遠近秋",
+        (1, 2, 1, 1, 2, 2, 1),
+        (0, 3, 0, 3, 3, 3, 0),
+        (SEM_BIT_ASTRONOMY, SEM_BIT_COLOR_LIGHT, SEM_BIT_ASTRONOMY, SEM_BIT_COLOR_LIGHT, 4096, 4096, SEM_BIT_SEASON_TIME),
+        role="down",
+        line_id=428101,
+        poem_id=46045,
+    )
+    rr_stub = {"s_syn": 0.97, "s_sem": 0.95}
+    exp_yan = scorer.explain_pair(up_hua, dn_yan, rerank_out=rr_stub)
+    sc_from_up = scorer.score_candidates(up_hua, [dn_yan], rerank_outputs=[rr_stub])[0]
+    sc_from_dn = scorer.score_candidates(dn_yan, [up_hua], rerank_outputs=[rr_stub])[0]
+    for out in (exp_yan, sc_from_up, sc_from_dn):
+        assert DEFECT_TOPO_MISMATCH in out["defects"]
+        assert STYLE_GONGDUI not in out["styles"]
+        assert out["delta_sum"] >= 0.16
+    assert pytest.approx(exp_yan["total_score"], abs=1e-6) == sc_from_up["total_score"]
+    assert pytest.approx(exp_yan["total_score"], abs=1e-6) == sc_from_dn["total_score"]
+
+    # Particle-only repetition (`之...之...`) MUST NOT trigger false `未应重字`
+    up_zhi = _mk_line("春風吹之秋月之", (1, 1, 1, 1, 1, 2, 2), (0, 0, 2, 10, 0, 0, 10), (4, 1, 32768, 0, 4, 1, 0), role="up")
+    dn_no_zhi = _mk_line("白雲歸去青山高", (2, 1, 1, 2, 1, 1, 1), (3, 0, 2, 2, 3, 0, 3), (2048, 1, 32768, 32768, 2048, 2, 32768), role="down")
+    assert DEFECT_TOPO_MISMATCH not in scorer.explain_pair(up_zhi, dn_no_zhi)["defects"]
+
+    # 3. Sentence-final modal particle conservation (`流水落花春去也`)
+    up_liushui = _mk_line(
+        "流水落花春去也",
+        (1, 2, 2, 1, 1, 2, 2),
+        (3, 0, 3, 0, 0, 2, 10),
+        (32768, SEM_BIT_GEOGRAPHY, 32768, SEM_BIT_FLORA, SEM_BIT_SEASON_TIME, 32768, 0),
+        role="up",
+        func_mask=1 << 6,
+    )
+    dn_shuang = _mk_line(
+        "新秋過雨月如霜",
+        (1, 1, 2, 2, 2, 1, 1),
+        (3, 0, 2, 0, 0, 2, 0),
+        (32768, SEM_BIT_SEASON_TIME, 32768, SEM_BIT_ASTRONOMY, SEM_BIT_ASTRONOMY, 32768, SEM_BIT_ASTRONOMY),
+        role="down",
+    )
+    dn_xiaoran = _mk_line(
+        "故家遺俗日蕭然",
+        (2, 1, 1, 2, 2, 1, 1),
+        (3, 0, 3, 0, 0, 3, 10),
+        (32768, 32, 32768, 512, 1, 32768, 0),
+        role="down",
+        func_mask=1 << 6,
+    )
+    dn_youzai = _mk_line(
+        "遠山高樹思悠哉",
+        (2, 1, 1, 2, 2, 1, 1),
+        (3, 0, 3, 0, 0, 3, 10),
+        (32768, SEM_BIT_GEOGRAPHY, 32768, SEM_BIT_FLORA, SEM_BIT_EMOTION_SENSE, 32768, 0),
+        role="down",
+        func_mask=1 << 6,
+    )
+    exp_shuang = scorer.explain_pair(up_liushui, dn_shuang, rerank_out={"s_syn": 0.94, "s_sem": 0.92})
+    exp_xiaoran = scorer.explain_pair(up_liushui, dn_xiaoran, rerank_out={"s_syn": 0.95, "s_sem": 0.92})
+    exp_youzai = scorer.explain_pair(up_liushui, dn_youzai, rerank_out={"s_syn": 0.92, "s_sem": 0.90})
+    for bad_tail_exp in (exp_shuang, exp_xiaoran):
+        assert DEFECT_PIANKU in bad_tail_exp["defects"]
+        assert STYLE_GONGDUI not in bad_tail_exp["styles"]
+        assert bad_tail_exp["delta_sum"] >= 0.14
+        assert any("句尾虚实失称" in d for d in bad_tail_exp["diagnostics"])
+        assert bad_tail_exp["char_grid"][-1]["upos_match"] is False
+    assert DEFECT_PIANKU not in exp_youzai["defects"]
+    assert STYLE_GONGDUI in exp_youzai["styles"]
+    assert exp_youzai["total_score"] > exp_shuang["total_score"] + 0.25
+
+    # 4. Positional mismatch gating (`暮年作吏寧長策` >> `急流勇退真難事`), false `反对` block (`砌下 / 亭高`), and cross-repeat `工对` block
+    dn_fushi = {
+        **_mk_line(
+            "浮世除詩盡強名",
+            (1, 2, 1, 1, 2, 1, 1),
+            (3, 0, 2, 0, 2, 3, 0),
+            (32768, SEM_BIT_SEASON_TIME | SEM_BIT_LIT_OFFICE, 0, SEM_BIT_LIT_OFFICE, 32768, 32768, SEM_BIT_LIT_OFFICE),
+            role="down",
+            func_mask=1 << 2,
+        ),
+        "rhythm_id": 8,
+    }
+    up_munian = {
+        **_mk_line(
+            "暮年作吏寧長策",
+            (2, 1, 2, 2, 1, 1, 2),
+            (0, 0, 2, 0, 4, 3, 0),
+            (SEM_BIT_SEASON_TIME, SEM_BIT_SEASON_TIME, 32768 | SEM_BIT_LIT_OFFICE, SEM_BIT_LIT_OFFICE, 32768, 32768, SEM_BIT_LIT_OFFICE),
+            role="up",
+        ),
+        "rhythm_id": 8,
+    }
+    up_jiliu = {
+        **_mk_line(
+            "急流勇退真難事",
+            (2, 1, 2, 2, 1, 1, 2),
+            (4, 2, 4, 2, 4, 3, 0),
+            (32768, 32768, 32768, 32768, 32768, 32768, 32768 | SEM_BIT_LIT_OFFICE),
+            role="up",
+        ),
+        "rhythm_id": 8,
+    }
+    exp_munian = scorer.explain_pair(up_munian, dn_fushi, rerank_out={"s_syn": 0.90, "s_sem": 0.86})
+    exp_jiliu = scorer.explain_pair(up_jiliu, dn_fushi, rerank_out={"s_syn": 0.96, "s_sem": 0.94})
+    assert STYLE_GONGDUI in exp_munian["styles"]
+    assert STYLE_GONGDUI not in exp_jiliu["styles"]
+    assert exp_munian["total_score"] > exp_jiliu["total_score"] + 0.15
+
+    # `砌下落梅如雪亂 / 亭高望遠破天慳`: 3 UPOS mismatches -> NO `工对` AND NO false `反对` on `下[NOUN]` vs `高[ADJ]`!
+    up_qixia = _mk_line(
+        "砌下落梅如雪亂",
+        (2, 2, 2, 1, 1, 2, 2),
+        (0, 0, 3, 0, 2, 0, 3),
+        (SEM_BIT_ARCHITECTURE, SEM_BIT_DIRECTION_LOC, 32768, SEM_BIT_FLORA, 32768, SEM_BIT_ASTRONOMY, 32768),
+        role="up",
+    )
+    dn_tinggao = _mk_line(
+        "亭高望遠破天慳",
+        (1, 1, 2, 2, 2, 1, 1),
+        (0, 3, 2, 3, 2, 0, 3),
+        (SEM_BIT_ARCHITECTURE, 32768, 32768, 4096 | 32768, 32768, SEM_BIT_ASTRONOMY, 32768),
+        role="down",
+    )
+    exp_ting = scorer.explain_pair(up_qixia, dn_tinggao, rerank_out={"s_syn": 0.88, "s_sem": 0.82, "p_anti": 0.70})
+    assert STYLE_GONGDUI not in exp_ting["styles"]
+    assert STYLE_FANDUI not in exp_ting["styles"]
+    assert exp_ting["bonus_anti"] == 0.0
+    assert sum(1 for c in exp_ting["char_grid"] if not c["upos_match"]) == 3
+
+    # Cross-position character repeat (`綠暗紅藏起暝煙` repeats `暗` vs `花明月暗籠輕霧`) MUST forbid `工对`
+    dn_cross_rep = _mk_line(
+        "綠暗紅藏起暝煙",
+        (2, 2, 1, 1, 2, 2, 1),
+        (0, 3, 0, 3, 2, 3, 0),
+        (SEM_BIT_COLOR_LIGHT, SEM_BIT_COLOR_LIGHT, SEM_BIT_COLOR_LIGHT, 32768, 32768, SEM_BIT_COLOR_LIGHT, SEM_BIT_ASTRONOMY),
+        role="down",
+    )
+    exp_cross = scorer.explain_pair(up_hua, dn_cross_rep, rerank_out={"s_syn": 0.98, "s_sem": 0.92})
+    assert DEFECT_CROSS_POS_REPEAT in exp_cross["defects"]
+    assert STYLE_GONGDUI not in exp_cross["styles"]
+    assert STYLE_KUANDUI in exp_cross["styles"]
+
+    # 5. Presence vs absence of `word_spans` NEVER creates a `compute_rule_structural_scores` gap
+    with_spans = _adapt_line({**up_munian, "word_spans": ((0, 2), (2, 4), (4, 5), (5, 7))}, "up")
+    without_spans = _adapt_line({k: v for k, v in up_munian.items() if k != "word_spans"}, "up")
+    dn_no_spans = _adapt_line({k: v for k, v in dn_fushi.items() if k != "word_spans"}, "down")
+    assert compute_rule_structural_scores(with_spans, dn_no_spans) == compute_rule_structural_scores(without_spans, dn_no_spans)
+
+
+

@@ -136,16 +136,16 @@ def compute_composite_score(
     w_d: float = 1.00,
     w_b: float = 0.08,
 ) -> float:
-    """Isomorphic bounded positive composite score formula (§2.3).
+    """Isomorphic bounded positive composite score formula (§2.3, capped at `<= 1.0`).
 
     Matches WebUI client-side slider formula identically:
       s_struct = (1 - alpha) * s_syn + alpha * s_sem + topo_bonus
-      score = s_struct * (tier_gamma ** w_t) * max(0.05, 1.0 - w_d * delta_sum) + w_b * bonus_anti
+      score = min(1.0, s_struct * (tier_gamma ** w_t) * max(0.05, 1.0 - w_d * delta_sum) + w_b * bonus_anti)
     """
     s_struct = (1.0 - alpha) * s_syn + alpha * s_sem + topo_bonus
     tone_factor = tier_gamma ** w_t
     defect_factor = max(0.05, 1.0 - w_d * delta_sum)
-    return float(s_struct * tone_factor * defect_factor + w_b * bonus_anti)
+    return min(1.0, float(s_struct * tone_factor * defect_factor + w_b * bonus_anti))
 
 
 def to_trad_tags(tags: list[str]) -> list[str]:
@@ -307,6 +307,7 @@ class ExplainResponseDict(ScoredCandidateDict):
     up_profile: ProfileEventDict
     down_profile: ProfileEventDict
     tail_tone_valid: bool
+    roles_reversed: bool
     tail_diagnostic: str | None
     diagnostics: list[str]
     score_breakdown: dict[str, float]

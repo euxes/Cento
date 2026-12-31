@@ -32,6 +32,7 @@ from cento.constants import (
     BUCKETS_DIR,
     FUNCTION_UPOS_IDS,
     PROFILES_DIR,
+    SEM_BIT_ACTION_STATE,
     SEM_BIT_ARCHITECTURE,
     SEM_BIT_ARTIFACT,
     SEM_BIT_ASTRONOMY,
@@ -91,10 +92,10 @@ assert BUCKET_RECORD_DTYPE.itemsize == 32, f"Expected 32B record, got {BUCKET_RE
 UPOS_COMPAT_MATRIX = np.array(
     [
         # NOUN  PROPN VERB  ADJ   ADV   NUM   PRON  AUX   ADP   CONJ  PART  OTHER
-        [1.00, 0.88, 0.12, 0.24, 0.04, 0.28, 0.28, 0.00, 0.04, 0.00, 0.00, 0.18],  # 0 NOUN
+        [1.00, 0.88, 0.12, 0.32, 0.04, 0.28, 0.28, 0.00, 0.04, 0.00, 0.00, 0.18],  # 0 NOUN
         [0.88, 1.00, 0.08, 0.18, 0.04, 0.24, 0.24, 0.00, 0.04, 0.00, 0.00, 0.18],  # 1 PROPN
         [0.12, 0.08, 1.00, 0.48, 0.22, 0.04, 0.04, 0.32, 0.38, 0.04, 0.04, 0.12],  # 2 VERB
-        [0.24, 0.18, 0.48, 1.00, 0.32, 0.26, 0.08, 0.18, 0.08, 0.04, 0.04, 0.12],  # 3 ADJ
+        [0.32, 0.18, 0.48, 1.00, 0.32, 0.26, 0.08, 0.18, 0.08, 0.04, 0.04, 0.12],  # 3 ADJ
         [0.04, 0.04, 0.22, 0.32, 1.00, 0.12, 0.18, 0.38, 0.32, 0.32, 0.22, 0.12],  # 4 ADV
         [0.28, 0.24, 0.04, 0.26, 0.12, 1.00, 0.18, 0.00, 0.00, 0.00, 0.00, 0.12],  # 5 NUM
         [0.28, 0.24, 0.04, 0.08, 0.18, 0.18, 1.00, 0.24, 0.18, 0.14, 0.18, 0.12],  # 6 PRON
@@ -367,6 +368,17 @@ def _build_single_pos_lut(
     func_match = (_SIG_FUNC == (1 if q_is_func else 0)).astype(np.float32)
     pos_term = w_pos_i * (0.88 * upos_scores + 0.12 * func_match)
 
+    # Sentence-final modal particle conservation (§1.2: e.g. `流水落花春去也` -> `...乎/哉/焉/耶/兮`)
+    if pos == length - 1:
+        if u_q == 10:
+            pos_term = (
+                pos_term
+                + np.where(_SIG_UPOS == 10, np.float32(2.4), np.float32(0.0))
+                + np.where(_SIG_FUNC == 1, np.float32(1.1), np.float32(-0.8))
+            )
+        elif not q_is_func:
+            pos_term = pos_term - np.where(_SIG_UPOS == 10, np.float32(1.2), np.float32(0.0))
+
     # Dual tonal inversion T(q): pure opposite tone (1.0) slightly preferred over dual-reading (0.82)
     qt = int(q_tone_bit) & TONE_BIT_BOTH
     if pos == length - 1:
@@ -448,6 +460,8 @@ _SPEC_DELTA_I16 = np.round(
     * np.float32(2048.0)
 ).astype(np.int16)
 _SPEC_BIAS_I32 = np.int32(round(0.50 * 2048.0))
+_TOPO_ROW0_BIAS_I32 = np.int32(2560)
+_TOPO_ROW0_BIAS_F32 = np.float32(2560.0 / 2048.0)
 del _U16_ALL, _BC16_ALL
 
 
@@ -473,9 +487,9 @@ def _build_topo_affinity_luts() -> dict[int, np.ndarray]:
             id_has_adj_aa[tid] = any((j - i) == 1 for i, j in edges)
 
         mat = np.zeros((256, 256), dtype=np.int16)
-        # Row 0: query has NO intra-line repetition -> penalize unrequested candidate reduplication (`AA`)
+        # Row 0: query has NO intra-line repetition -> penalize unrequested single-side repetition (`AA` or `A_A`)
         for c_id in range(1, 256):
-            pen = -0.85 if id_has_adj_aa.get(c_id, True) else -0.35
+            pen = -1.15 if id_has_adj_aa.get(c_id, True) else -0.95
             mat[0, c_id] = np.int16(round(pen * 2048.0))
 
         for q_id in range(1, 256):
@@ -510,8 +524,7 @@ class BucketScanner:
 
     _SWAR_L15 = np.uint64(0x7FFF7FFF7FFF7FFF)
     _SWAR_H16 = np.uint64(0x8000800080008000)
-    _SWAR_MAGIC_LO = np.uint64(0x0001000200040008)
-    _SWAR_MAGIC_HI = np.uint64(0x0000000100020004)
+    _SWAR_MAGIC_DIRECT = np.uint64(0x0000200040008001)
 
     def __init__(
         self,
@@ -547,6 +560,7 @@ class BucketScanner:
 
         step = 65_536
         acc_buf = np.empty(min(step, max(1, N)), dtype=np.int32)
+        row0_topo_i32 = _TOPO_AFFINITY_I16[L][0].astype(np.int32)
         for s in range(0, N, step):
             e = min(N, s + step)
             sub = records[s:e]
@@ -559,7 +573,8 @@ class BucketScanner:
             self._p45[s:e] = cs[:, 4].astype(np.uint16) | np.left_shift(cs[:, 5].astype(np.uint16), 7)
             self._p6r[s:e] = cs[:, 6].astype(np.uint16) | np.left_shift((rn & np.uint8(0x3F)).astype(np.uint16), 7)
             self._neg_col[s:e] = np.right_shift(rn, np.uint8(7))
-            self._topo_col[s:e] = sub["intra_topo_id"]
+            t_col = sub["intra_topo_id"]
+            self._topo_col[s:e] = t_col
 
             self._sem_lo64[s:e] = (
                 sm[:, 0].astype(np.uint64)
@@ -578,6 +593,10 @@ class BucketScanner:
             for col_i in range(L):
                 acc += _SPEC_DELTA_I16[sm[:, col_i]]
             np.maximum(acc, 0, out=acc)
+            # Pre-fuse `+2560` bias + `q_topo == 0` row-0 penalty directly into `_spec_u16` (0 extra memory,
+            # 0 runtime topo passes for the 95% `q_topo == 0` queries!)
+            acc += _TOPO_ROW0_BIAS_I32
+            acc += row0_topo_i32[t_col]
             self._spec_u16[s:e] = acc.astype(np.uint16)
         del acc_buf
 
@@ -647,21 +666,47 @@ class BucketScanner:
 
         L = self.length
         w_pos, w_sem, w_tone = _position_weights(L)
+        w_sem = w_sem.copy()
+        q_rhy = int(rhythm_id) & 0x3F
 
         pos_luts = [np.zeros(128, dtype=np.float32) for _ in range(7)]
         q_sem = np.zeros(7, dtype=np.uint16)
+        q_macro_extra = np.zeros(7, dtype=np.uint16)
         for i in range(L):
-            is_f = ((int(func_mask) >> i) & 1) or (int(coarse_upos[i]) in FUNCTION_UPOS_IDS)
-            pos_luts[i] = _build_single_pos_lut(
+            u_i = int(coarse_upos[i])
+            is_f = ((int(func_mask) >> i) & 1) or (u_i in FUNCTION_UPOS_IDS)
+            lut = _build_single_pos_lut(
                 pos=i,
                 length=L,
                 q_tone_bit=int(tone_bits[i]),
-                q_upos_id=int(coarse_upos[i]),
+                q_upos_id=u_i,
                 q_is_func=int(is_f),
                 inferred_role=inferred_role,
                 w_pos_i=float(w_pos[i]),
                 w_tone_i=float(w_tone[i]),
             )
+            # Symmetric disyllabic modifier-noun head (`浮世 [ADJ+NOUN]` <-> `暮年 [NOUN+NOUN]`)
+            if i in (0, 2) and i + 1 < L and int(coarse_upos[i + 1]) == 0 and u_i in (0, 3):
+                mod_mask = (_SIG_UPOS == 0) | (_SIG_UPOS == 3)
+                cur_u = UPOS_COMPAT_MATRIX[min(11, max(0, u_i)), _SIG_UPOS]
+                boost_u = np.maximum(cur_u, np.float32(0.88)) - cur_u
+                lut = lut + np.float32(float(w_pos[i]) * 0.88) * np.where(mod_mask, boost_u, np.float32(0.0))
+                if u_i == 3 and int(sem_masks[i]) == SEM_BIT_ACTION_STATE:
+                    w_sem[i] *= np.float32(0.25)
+                elif u_i == 0 and (int(sem_masks[i]) & int(sem_masks[i + 1])) != 0:
+                    q_macro_extra[i] = np.uint16(SEM_BIT_ACTION_STATE)
+            # Compensate cleared `sem_mask=0` on frame-marked light verbs/prepositions (`作吏` <-> `除詩`)
+            if i in (2, 4) and not is_f and u_i == 2 and (int(sem_masks[i]) & SEM_BIT_ACTION_STATE) != 0:
+                frame_func_verb = (_SIG_FUNC == 1) & ((_SIG_UPOS == 2) | (_SIG_UPOS == 8))
+                lut = lut + np.where(frame_func_verb, np.float32(0.82 * float(w_sem[i])), np.float32(0.0))
+            # 7-char `2-2-1-2` (`rhy == 8`) single-char lead slot `pos == 4` (`盡-強名` <-> `寧-長策`)
+            if L == 7 and i == 4 and q_rhy == 8 and u_i in (2, 4, 7, 8) and int(coarse_upos[6]) in (0, 1):
+                lead_mask = (_SIG_UPOS == 2) | (_SIG_UPOS == 4) | (_SIG_UPOS == 7) | (_SIG_UPOS == 8)
+                cur_u = UPOS_COMPAT_MATRIX[min(11, max(0, u_i)), _SIG_UPOS]
+                boost_u = np.maximum(cur_u, np.float32(0.88)) - cur_u
+                lut = lut + np.float32(float(w_pos[i]) * 0.88) * np.where(lead_mask, boost_u, np.float32(0.0))
+
+            pos_luts[i] = lut
             q_sem[i] = np.uint16(int(sem_masks[i]) & 0xFFFF)
 
         # Apply interactive feedback prototype boosts & negative syntax/meaning penalties directly to LUTs!
@@ -684,9 +729,8 @@ class BucketScanner:
                 bad_u = int(pen["upos_id"])
                 strength = float(pen.get("penalty", 0.55))
                 if 0 <= p_idx < L:
-                    pos_luts[p_idx] = np.maximum(
-                        np.float32(0.0),
-                        pos_luts[p_idx] - np.float32(strength) * (_SIG_UPOS == bad_u).astype(np.float32),
+                    pos_luts[p_idx] = (
+                        pos_luts[p_idx] - np.float32(strength) * (_SIG_UPOS == bad_u).astype(np.float32)
                     )
 
             for s_pen in feedback_spec.get("neg_sem_penalties", ()):
@@ -713,22 +757,71 @@ class BucketScanner:
                     # Small in-memory synthetic unit-test arrays (which may use unsorted fixture `line_id`s)
                     excluded_bpos = np.flatnonzero(np.isin(lid_col, excl_arr)).astype(np.int64)
 
-        q_rhy = int(rhythm_id) & 0x3F
         rhy_lut = np.zeros(64, dtype=np.float32)
         rhy_lut[q_rhy] = np.float32(0.75)
 
         q_topo = int(intra_topo_id) & 0xFF
         topo_row_i16 = _TOPO_AFFINITY_I16[L][q_topo]
+        topo_diff_i32 = (
+            (topo_row_i16.astype(np.int32) - _TOPO_AFFINITY_I16[L][0].astype(np.int32))
+            if q_topo != 0
+            else None
+        )
+        topo_nonpos_lut = (topo_row_i16 <= 0) if (strict_topo and q_topo != 0) else None
+        bias_f32 = _TOPO_ROW0_BIAS_F32
+        min_valid_raw = int(_TOPO_ROW0_BIAS_I32) + 1
 
-        # Build 4 L1-cache-resident 14-bit Pair LUTs (float32 -> fixed-point uint16, scale=2048, max < 26000)
         SCALE = np.float32(2048.0)
         INV_SCALE = np.float32(1.0 / 2048.0)
+
+        # Precompute incremental per-position delta LUTs & masks for <=2 Channel B borrow expansions
+        # BEFORE applying constant non-negativity shifts to `pos_luts` so `new_lut - pos_luts[pos]` is shift-invariant!
+        borrow_specs: list[list[tuple[int, np.ndarray | None, np.uint16, np.uint16, np.int32]]] = []
+        if borrows and top_k_b > 0:
+            for b_exp in borrows[:2]:
+                pos_ops: list[tuple[int, np.ndarray | None, np.uint16, np.uint16, np.int32]] = []
+                for pos in b_exp.positions:
+                    if not (0 <= pos < L):
+                        continue
+                    alt_u = b_exp.alt_upos.get(pos, int(coarse_upos[pos]))
+                    delta_lut_i32: np.ndarray | None = None
+                    if alt_u != int(coarse_upos[pos]):
+                        new_lut = _build_single_pos_lut(
+                            pos=pos,
+                            length=L,
+                            q_tone_bit=int(tone_bits[pos]),
+                            q_upos_id=alt_u,
+                            q_is_func=int(alt_u in FUNCTION_UPOS_IDS),
+                            inferred_role=inferred_role,
+                            w_pos_i=float(w_pos[pos]),
+                            w_tone_i=float(w_tone[pos]),
+                        )
+                        delta_lut_i32 = np.round((new_lut - pos_luts[pos]) * SCALE).astype(np.int32)
+                    old_m = q_sem[pos]
+                    new_m = np.uint16(b_exp.alt_sem_masks.get(pos, int(old_m)) & 0xFFFF)
+                    ws_i32 = np.int32(round(float(w_sem[pos]) * 2048.0))
+                    pos_ops.append((pos, delta_lut_i32, old_m, new_m, ws_i32))
+                if pos_ops:
+                    borrow_specs.append(pos_ops)
+
+        # Shift any negative penalty entries (e.g. tail particle `-1.2` or feedback penalty) by a constant `>= 0`
+        # so all candidate relative differences stay 100% exact while `uint16` Pair LUTs never underflow!
+        has_fb_upos_pen = bool(feedback_spec and feedback_spec.get("neg_upos_penalties"))
+        for i in (range(L) if has_fb_upos_pen else (L - 1,)):
+            min_v = float(pos_luts[i].min())
+            if min_v < 0.0:
+                pos_luts[i] = pos_luts[i] - np.float32(min_v)
+
+        # Build 4 L1-cache-resident 14-bit Pair LUTs (float32 -> fixed-point uint16, scale=2048, max < 36000)
         lut01 = np.round((pos_luts[0][None, :] + pos_luts[1][:, None]).ravel() * SCALE).astype(np.uint16)
         lut23 = np.round((pos_luts[2][None, :] + pos_luts[3][:, None]).ravel() * SCALE).astype(np.uint16)
         lut45 = np.round((pos_luts[4][None, :] + pos_luts[5][:, None]).ravel() * SCALE).astype(np.uint16)
         lut6r = np.round((pos_luts[6][None, :] + rhy_lut[:, None]).ravel() * SCALE).astype(np.uint16)
 
-        q_macro = np.array([expand_to_macro_domain(int(q_sem[i])) for i in range(7)], dtype=np.uint16)
+        q_macro = np.array(
+            [expand_to_macro_domain(int(q_sem[i])) | int(q_macro_extra[i]) for i in range(7)],
+            dtype=np.uint16,
+        )
         idx128 = np.arange(128, dtype=np.uint8)
         fine_combo_f32 = np.zeros(128, dtype=np.float32)
         macro_combo_f32 = np.zeros(128, dtype=np.float32)
@@ -767,42 +860,16 @@ class BucketScanner:
         has_macro = bool(qm_lo64 != 0 or qm_hi64 != 0)
         w_neg_u16 = np.uint16(round(0.22 * 2048.0)) if has_neg_polarity else np.uint16(0)
 
-        # Precompute incremental per-position delta LUTs & masks for <=2 Channel B borrow expansions
-        borrow_specs: list[list[tuple[int, np.ndarray | None, np.uint16, np.uint16, np.int32]]] = []
-        if borrows and top_k_b > 0:
-            for b_exp in borrows[:2]:
-                pos_ops: list[tuple[int, np.ndarray | None, np.uint16, np.uint16, np.int32]] = []
-                for pos in b_exp.positions:
-                    if not (0 <= pos < L):
-                        continue
-                    alt_u = b_exp.alt_upos.get(pos, int(coarse_upos[pos]))
-                    delta_lut_i32: np.ndarray | None = None
-                    if alt_u != int(coarse_upos[pos]):
-                        new_lut = _build_single_pos_lut(
-                            pos=pos,
-                            length=L,
-                            q_tone_bit=int(tone_bits[pos]),
-                            q_upos_id=alt_u,
-                            q_is_func=int(alt_u in FUNCTION_UPOS_IDS),
-                            inferred_role=inferred_role,
-                            w_pos_i=float(w_pos[pos]),
-                            w_tone_i=float(w_tone[pos]),
-                        )
-                        delta_lut_i32 = np.round((new_lut - pos_luts[pos]) * SCALE).astype(np.int32)
-                    old_m = q_sem[pos]
-                    new_m = np.uint16(b_exp.alt_sem_masks.get(pos, int(old_m)) & 0xFFFF)
-                    ws_i32 = np.int32(round(float(w_sem[pos]) * 2048.0))
-                    pos_ops.append((pos, delta_lut_i32, old_m, new_m, ws_i32))
-                if pos_ops:
-                    borrow_specs.append(pos_ops)
-
         eff_ka = min(int(top_k_a), self.size)
         eff_kb = min(int(top_k_b), self.size) if borrow_specs else 0
 
         L15 = self._SWAR_L15
         H16 = self._SWAR_H16
-        M_LO = self._SWAR_MAGIC_LO
-        M_HI = self._SWAR_MAGIC_HI
+        M_DIR = self._SWAR_MAGIC_DIRECT
+        q_lo_no_h16 = (q_lo64 & H16) == 0
+        q_hi_no_h16 = (q_hi64 & H16) == 0
+        qm_lo_no_h16 = (qm_lo64 & H16) == 0
+        qm_hi_no_h16 = (qm_hi64 & H16) == 0
 
         def _eval_chunk(chunk_id: int) -> tuple[np.ndarray, np.ndarray, list[tuple[np.ndarray, np.ndarray]]]:
             s, e = self._chunks[chunk_id]
@@ -820,94 +887,120 @@ class BucketScanner:
             sem_idx = raw_sem[:n_c]
             work_i32 = raw_i32[:n_c]
 
-            # Carry-SWAR fine semantic lanes (zero heap allocation via in-place `out=`)
+            # Zero-allocation Carry-SWAR fine semantic lanes (`M_DIR` gathers bits 15,31,47,63 into 60..63)
             np.bitwise_and(self._sem_lo64[s:e], q_lo64, out=u64_a)
-            np.bitwise_and(u64_a, L15, out=u64_b)
-            np.add(u64_b, L15, out=u64_b)
-            np.bitwise_or(u64_b, u64_a, out=u64_b)
-            np.bitwise_and(u64_b, H16, out=u64_b)
-            np.right_shift(u64_b, np.uint64(15), out=u64_b)
-            np.multiply(u64_b, M_LO, out=u64_b)
-            np.right_shift(u64_b, np.uint64(48), out=u64_b)
-            np.bitwise_and(u64_b, np.uint64(0x0F), out=u64_a)  # u64_a holds b_lo
+            if q_lo_no_h16:
+                np.add(u64_a, L15, out=u64_a)
+                np.bitwise_and(u64_a, H16, out=u64_a)
+                np.multiply(u64_a, M_DIR, out=u64_a)
+                np.right_shift(u64_a, np.uint64(60), out=u64_a)
+            else:
+                np.bitwise_and(u64_a, L15, out=u64_b)
+                np.add(u64_b, L15, out=u64_b)
+                np.bitwise_or(u64_b, u64_a, out=u64_b)
+                np.bitwise_and(u64_b, H16, out=u64_b)
+                np.multiply(u64_b, M_DIR, out=u64_b)
+                np.right_shift(u64_b, np.uint64(60), out=u64_a)
 
             if L == 7 and q_hi64 != 0:
                 np.bitwise_and(self._sem_hi64[s:e], q_hi64, out=u64_b)
-                # reuse shift/carry in place
-                hi_low = u64_b & L15
-                np.add(hi_low, L15, out=hi_low)
-                np.bitwise_or(hi_low, u64_b, out=u64_b)
-                np.bitwise_and(u64_b, H16, out=u64_b)
-                np.right_shift(u64_b, np.uint64(15), out=u64_b)
-                np.multiply(u64_b, M_HI, out=u64_b)
-                np.right_shift(u64_b, np.uint64(32), out=u64_b)
-                np.bitwise_and(u64_b, np.uint64(0x07), out=u64_b)
-                np.left_shift(u64_b, np.uint64(4), out=u64_b)
-                np.bitwise_or(u64_a, u64_b, out=u64_a)
+                if q_hi_no_h16:
+                    np.add(u64_b, L15, out=u64_b)
+                    np.bitwise_and(u64_b, H16, out=u64_b)
+                    np.multiply(u64_b, M_DIR, out=u64_b)
+                    np.right_shift(u64_b, np.uint64(56), out=u64_b)
+                    np.bitwise_or(u64_a, u64_b, out=u64_a)
+                else:
+                    # Save 4-bit `b_lo` in `sem_idx` so `u64_a` can serve as temp carry buffer (0 extra buffer!)
+                    np.copyto(sem_idx, u64_a, casting="unsafe")
+                    np.bitwise_and(u64_b, L15, out=u64_a)
+                    np.add(u64_a, L15, out=u64_a)
+                    np.bitwise_or(u64_a, u64_b, out=u64_b)
+                    np.bitwise_and(u64_b, H16, out=u64_b)
+                    np.multiply(u64_b, M_DIR, out=u64_b)
+                    np.right_shift(u64_b, np.uint64(56), out=u64_b)
+                    u64_a[:] = sem_idx
+                    np.bitwise_or(u64_a, u64_b, out=u64_a)
             elif L == 5 and q_hi64 != 0:
                 np.bitwise_and(self._sem_hi64[s:e], q_hi64, out=u64_b)
                 u64_a |= np.where(u64_b != 0, np.uint64(16), np.uint64(0))
 
-            np.copyto(sem_idx, u64_a, casting="unsafe")
-
             np.take(lut01, self._p01[s:e], out=sc_u16)
+            np.take(sem_lut_u16, u64_a.view(np.intp), out=tmp_u16)
+            np.add(sc_u16, tmp_u16, out=sc_u16)
             np.take(lut23, self._p23[s:e], out=tmp_u16)
             np.add(sc_u16, tmp_u16, out=sc_u16)
             np.take(lut45, self._p45[s:e], out=tmp_u16)
             np.add(sc_u16, tmp_u16, out=sc_u16)
             np.take(lut6r, self._p6r[s:e], out=tmp_u16)
             np.add(sc_u16, tmp_u16, out=sc_u16)
-            np.take(sem_lut_u16, sem_idx, out=tmp_u16)
-            np.add(sc_u16, tmp_u16, out=sc_u16)
             np.add(sc_u16, self._spec_u16[s:e], out=sc_u16)
 
             if has_macro:
                 np.bitwise_and(self._sem_lo64[s:e], qm_lo64, out=u64_a)
-                np.bitwise_and(u64_a, L15, out=u64_b)
-                np.add(u64_b, L15, out=u64_b)
-                np.bitwise_or(u64_b, u64_a, out=u64_b)
-                np.bitwise_and(u64_b, H16, out=u64_b)
-                np.right_shift(u64_b, np.uint64(15), out=u64_b)
-                np.multiply(u64_b, M_LO, out=u64_b)
-                np.right_shift(u64_b, np.uint64(48), out=u64_b)
-                np.bitwise_and(u64_b, np.uint64(0x0F), out=u64_a)
+                if qm_lo_no_h16:
+                    np.add(u64_a, L15, out=u64_a)
+                    np.bitwise_and(u64_a, H16, out=u64_a)
+                    np.multiply(u64_a, M_DIR, out=u64_a)
+                    np.right_shift(u64_a, np.uint64(60), out=u64_a)
+                else:
+                    np.bitwise_and(u64_a, L15, out=u64_b)
+                    np.add(u64_b, L15, out=u64_b)
+                    np.bitwise_or(u64_b, u64_a, out=u64_b)
+                    np.bitwise_and(u64_b, H16, out=u64_b)
+                    np.multiply(u64_b, M_DIR, out=u64_b)
+                    np.right_shift(u64_b, np.uint64(60), out=u64_a)
                 if L == 7 and qm_hi64 != 0:
                     np.bitwise_and(self._sem_hi64[s:e], qm_hi64, out=u64_b)
-                    m_low = u64_b & L15
-                    np.add(m_low, L15, out=m_low)
-                    np.bitwise_or(m_low, u64_b, out=u64_b)
-                    np.bitwise_and(u64_b, H16, out=u64_b)
-                    np.right_shift(u64_b, np.uint64(15), out=u64_b)
-                    np.multiply(u64_b, M_HI, out=u64_b)
-                    np.right_shift(u64_b, np.uint64(32), out=u64_b)
-                    np.bitwise_and(u64_b, np.uint64(0x07), out=u64_b)
-                    np.left_shift(u64_b, np.uint64(4), out=u64_b)
-                    np.bitwise_or(u64_a, u64_b, out=u64_a)
+                    if qm_hi_no_h16:
+                        np.add(u64_b, L15, out=u64_b)
+                        np.bitwise_and(u64_b, H16, out=u64_b)
+                        np.multiply(u64_b, M_DIR, out=u64_b)
+                        np.right_shift(u64_b, np.uint64(56), out=u64_b)
+                        np.bitwise_or(u64_a, u64_b, out=u64_a)
+                    else:
+                        np.copyto(sem_idx, u64_a, casting="unsafe")
+                        np.bitwise_and(u64_b, L15, out=u64_a)
+                        np.add(u64_a, L15, out=u64_a)
+                        np.bitwise_or(u64_a, u64_b, out=u64_b)
+                        np.bitwise_and(u64_b, H16, out=u64_b)
+                        np.multiply(u64_b, M_DIR, out=u64_b)
+                        np.right_shift(u64_b, np.uint64(56), out=u64_b)
+                        u64_a[:] = sem_idx
+                        np.bitwise_or(u64_a, u64_b, out=u64_a)
                 elif L == 5 and qm_hi64 != 0:
                     np.bitwise_and(self._sem_hi64[s:e], qm_hi64, out=u64_b)
                     u64_a |= np.where(u64_b != 0, np.uint64(16), np.uint64(0))
-                np.copyto(sem_idx, u64_a, casting="unsafe")
-                np.take(macro_lut_u16, sem_idx, out=tmp_u16)
+                np.take(macro_lut_u16, u64_a.view(np.intp), out=tmp_u16)
                 np.add(sc_u16, tmp_u16, out=sc_u16)
 
             if w_neg_u16 != 0:
                 sc_u16 += self._neg_col[s:e].astype(np.uint16) * w_neg_u16
 
-            t_delta = topo_row_i16[self._topo_col[s:e]]
-            np.copyto(work_i32, sc_u16, casting="unsafe")
-            np.add(work_i32, t_delta, out=work_i32)
-            np.clip(work_i32, 1, 65000, out=work_i32)
-            enforce_topo = bool(strict_topo and q_topo != 0)
-            if enforce_topo:
-                work_i32[t_delta <= 0] = 0
+            topo_zero_mask = None
             chunk_excl: np.ndarray | None = None
             if excluded_bpos.size > 0:
                 lo_ex = int(np.searchsorted(excluded_bpos, s, side="left"))
                 hi_ex = int(np.searchsorted(excluded_bpos, e, side="left"))
                 if lo_ex < hi_ex:
                     chunk_excl = excluded_bpos[lo_ex:hi_ex] - s
+
+            if topo_diff_i32 is None:
+                # `q_topo == 0`: `_spec_u16` already includes `+2560 + row0_penalty` -> ZERO topo array passes!
+                if chunk_excl is not None:
+                    sc_u16[chunk_excl] = 0
+            else:
+                t_slice = self._topo_col[s:e]
+                np.take(topo_diff_i32, t_slice, out=work_i32)
+                if topo_nonpos_lut is not None:
+                    topo_zero_mask = topo_nonpos_lut[t_slice]
+                work_i32 += sc_u16
+                np.clip(work_i32, min_valid_raw, 65000, out=work_i32)
+                if topo_zero_mask is not None:
+                    work_i32[topo_zero_mask] = 0
+                if chunk_excl is not None:
                     work_i32[chunk_excl] = 0
-            np.copyto(sc_u16, work_i32, casting="unsafe")
+                np.copyto(sc_u16, work_i32, casting="unsafe")
 
             ka = min(eff_ka, n_c)
             if ka < n_c:
@@ -931,17 +1024,29 @@ class BucketScanner:
                             new_hit = (s_mat[:, pos] & new_m) != 0
                             work_i32 += new_hit * np.int32(round(ws_i32 * 1.15)) - old_hit * ws_i32
                     # Re-apply hard feedback / strict-topology masks so Channel B never resurrects masked rows!
-                    if enforce_topo:
-                        work_i32[t_delta <= 0] = 0
+                    if topo_zero_mask is not None:
+                        work_i32[topo_zero_mask] = 0
                     if chunk_excl is not None:
                         work_i32[chunk_excl] = 0
                     if kb < n_c:
                         part_b = np.argpartition(work_i32, -kb)[-kb:]
                     else:
                         part_b = np.arange(n_c, dtype=np.int64)
-                    b_chunk_out.append((part_b + s, work_i32[part_b].astype(np.float32) * INV_SCALE))
+                    sb_raw = work_i32[part_b]
+                    sb_out = np.where(
+                        sb_raw > _TOPO_ROW0_BIAS_I32,
+                        sb_raw.astype(np.float32) * INV_SCALE - bias_f32,
+                        np.float32(0.0),
+                    )
+                    b_chunk_out.append((part_b + s, sb_out))
 
-            return part_a + s, sc_u16[part_a].astype(np.float32) * INV_SCALE, b_chunk_out
+            sa_raw = sc_u16[part_a]
+            sa_out = np.where(
+                sa_raw > _TOPO_ROW0_BIAS_I32,
+                sa_raw.astype(np.float32) * INV_SCALE - bias_f32,
+                np.float32(0.0),
+            )
+            return part_a + s, sa_out, b_chunk_out
 
         with _SHARED_SCAN_LOCK:
             _ensure_shared_scratch(len(self._chunks), max(1, self._max_chunk))

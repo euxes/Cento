@@ -15,6 +15,8 @@ from cento.constants import (
     PROFILES_DIR,
     SEM_BIT_ACTION_STATE,
     SEM_BIT_ASTRONOMY,
+    SEM_BIT_COLOR_LIGHT,
+    SEM_BIT_EMOTION_SENSE,
     SEM_BIT_GEOGRAPHY,
 )
 from cento.profile import (
@@ -221,3 +223,62 @@ def test_offline_corpus_profiles_schema_when_built() -> None:
         if ndim == 2:
             assert arr.shape[1] == 7
         assert (PROFILES_DIR / f"{key}.npy").is_file()
+
+
+def test_issue5_predicative_adjectives_tail3_rhythm_and_avx2_safe_onnx(profiler: LineProfiler) -> None:
+    """Issue #5 regressions: `Degree=Pos` predicative `ADJ`, `ADV+ADJ+NOUN` tail-3 `2-2-1-2` rhythm, and `U8S8`-free ONNX."""
+    import onnx
+    from onnx import numpy_helper
+
+    # 1. Every signed INT8 weight matrix in `upos_int8.onnx` & `reranker_int8.onnx` MUST be strictly 7-bit `[-64, 64]`
+    # (`reduce_range=True`, `2 * 255 * 64 = 32640 <= 32767`), mathematically preventing `x86_64 AVX2` `VPMADDUBSW` overflow!
+    for onnx_file in (MODELS_DIR / "upos_int8.onnx", MODELS_DIR / "reranker_int8.onnx"):
+        if not onnx_file.is_file():
+            continue
+        model_proto = onnx.load(str(onnx_file))
+        overflow_weights = []
+        for init in model_proto.graph.initializer:
+            if init.data_type == onnx.TensorProto.INT8 and len(init.dims) >= 2:
+                arr = numpy_helper.to_array(init)
+                if int(arr.min()) < -64 or int(arr.max()) > 64:
+                    overflow_weights.append((init.name, int(arr.min()), int(arr.max())))
+        assert overflow_weights == [], f"AVX2 VPMADDUBSW overflow-prone INT8 weights in {onnx_file.name}: {overflow_weights[:5]}"
+
+    # 2. All 6 Issue #5 AVX2-repro lines decode cleanly without corrupted `OTHER` / spurious all-`VERB` collapse
+    p_sg = profiler.profile_line("山光悅鳥性")
+    assert [c.upos for c in p_sg.chars] == ["NOUN", "NOUN", "VERB", "NOUN", "NOUN"]
+
+    p_ty = profiler.profile_line("潭影空人心")
+    assert [c.upos for c in p_ty.chars] == ["NOUN", "NOUN", "VERB", "NOUN", "NOUN"]
+
+    p_yt = profiler.profile_line("鴉啼影亂天將暮")
+    assert p_yt.chars[0].upos == "NOUN" and p_yt.chars[2].upos == "NOUN"
+    assert p_yt.chars[5].upos == "ADV" and p_yt.chars[6].upos == "VERB"
+
+    # 3. Tail-3 `ADV + ADJ + NOUN` (`暮年作吏【寧-長策】`) matches `2-2-1-2` (`rhythm_id == 8`) of `浮世除詩【盡-強名】`
+    p_mn = profiler.profile_line("暮年作吏寧長策")
+    p_fs = profiler.profile_line("浮世除詩盡強名")
+    assert [c.upos for c in p_mn.chars[4:]] == ["ADV", "ADJ", "NOUN"]
+    assert p_mn.rhythm_str == "2-2-1-2" and p_mn.rhythm_id == 8
+    assert p_fs.rhythm_str == "2-2-1-2" and p_fs.rhythm_id == 8
+
+    # 4. Predicative stative adjectives (`Degree=Pos`) map to `ADJ` and preserve stative / color-light / emotion bits
+    p_by = profiler.profile_line("別易會難無可奈")
+    assert p_by.chars[0].upos == "VERB"
+    assert p_by.chars[1].upos == "ADJ" and (p_by.chars[1].sem_mask & SEM_BIT_ACTION_STATE) != 0
+    assert p_by.chars[3].upos == "ADJ" and (p_by.chars[3].sem_mask & SEM_BIT_ACTION_STATE) != 0
+
+    p_qx = profiler.profile_line("砌下落梅如雪亂")
+    assert p_qx.chars[2].upos == "ADJ" and p_qx.chars[3].upos == "NOUN"
+
+    p_hm = profiler.profile_line("花明月暗籠輕霧")
+    assert p_hm.chars[1].upos == "ADJ" and (p_hm.chars[1].sem_mask & SEM_BIT_COLOR_LIGHT) != 0
+    assert p_hm.chars[1].sem_mask & SEM_BIT_ACTION_STATE
+    assert p_hm.chars[3].upos == "ADJ" and (p_hm.chars[3].sem_mask & SEM_BIT_COLOR_LIGHT) != 0
+
+    p_zx = profiler.profile_line("醉鄉路穩宜頻到")
+    assert p_zx.chars[3].upos == "ADJ" and (p_zx.chars[3].sem_mask & SEM_BIT_ACTION_STATE) != 0
+
+    p_fq = profiler.profile_line("風情漸老見春羞")
+    assert p_fq.chars[6].upos == "ADJ" and (p_fq.chars[6].sem_mask & SEM_BIT_EMOTION_SENSE) != 0
+    assert p_fq.chars[6].sem_mask & SEM_BIT_ACTION_STATE

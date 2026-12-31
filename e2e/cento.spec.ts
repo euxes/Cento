@@ -376,4 +376,114 @@ test.describe('Cento M8 Classical Poetics WebUI — CI Gate ⑥ E2E Suite', () =
 
     expect(pageErrors).toEqual([])
   })
+
+  test('7. Search history persistence & script sync, Free Evaluator re-evaluation feedback, and reversed-role one-click swap', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = []
+    page.on('pageerror', (err) => pageErrors.push(err.message))
+
+    await page.goto('/')
+    await page.evaluate(() => localStorage.removeItem('cento_search_history_v1'))
+    await page.reload()
+
+    await expect(page.getByTestId('search-history-bar')).toHaveCount(0)
+
+    const searchInput = page.getByTestId('search-input')
+
+    // (a) Search two queries (using simplified input) -> deduplicated newest-first history persisted in active script
+    await searchInput.fill('高人以饮为忙事')
+    await page.getByTestId('search-submit-btn').click()
+    await expect(page.getByTestId('query-profile-bar')).toBeVisible()
+    await expect(page.getByTestId('candidate-card').first()).toBeVisible()
+
+    await searchInput.fill('鸟鸣山更幽')
+    await page.getByTestId('search-submit-btn').click()
+    await expect(page.getByTestId('inferred-role-badge')).toContainText('平尾')
+    await expect(page.getByTestId('candidate-card').first()).toBeVisible()
+
+    const historyBar = page.getByTestId('search-history-bar')
+    await expect(historyBar).toBeVisible()
+    const historyPills = page.getByTestId('search-history-pill')
+    await expect(historyPills).toHaveCount(2)
+    // Default view is Canonical Traditional
+    await expect(historyPills.nth(0)).toHaveText('鳥鳴山更幽')
+    await expect(historyPills.nth(1)).toHaveText('高人以飲為忙事')
+
+    // Switching Traditional <-> Simplified updates every history pill & heading immediately
+    await page.getByTestId('script-btn-simp').click()
+    await expect(historyBar).toContainText('最近寻对')
+    await expect(historyPills.nth(0)).toHaveText('鸟鸣山更幽')
+    await expect(historyPills.nth(1)).toHaveText('高人以饮为忙事')
+
+    await page.getByTestId('script-btn-trad').click()
+    await expect(historyBar).toContainText('最近尋對')
+    await expect(historyPills.nth(0)).toHaveText('鳥鳴山更幽')
+    await expect(historyPills.nth(1)).toHaveText('高人以飲為忙事')
+
+    // Reloading browser preserves search history cleanly
+    await page.reload()
+    await expect(page.getByTestId('search-history-bar')).toBeVisible()
+    await expect(page.getByTestId('search-history-pill')).toHaveCount(2)
+    await expect(page.getByTestId('search-history-pill').nth(1)).toHaveText('高人以飲為忙事')
+
+    // Clicking a history pill fills input, runs search immediately, and promotes it to index 0
+    await page.getByTestId('search-history-pill').nth(1).click()
+    await expect(searchInput).toHaveValue('高人以飲為忙事')
+    await expect(page.getByTestId('origin-couplet-card')).toContainText('浮世除詩盡強名')
+    await expect(page.getByTestId('search-history-pill').nth(0)).toHaveText('高人以飲為忙事')
+
+    // (b) Send selected candidate to Free Couplet Evaluator -> clicking "品評此聯" surfaces visible refresh feedback
+    await page.getByTestId('candidate-card').first().click()
+    await page.getByTestId('send-to-explain-btn').click()
+
+    const resultBox = page.getByTestId('explain-result-box')
+    await expect(resultBox).toBeVisible()
+    await expect(page.getByTestId('explain-refreshed-hint')).toHaveCount(0)
+
+    await page.getByTestId('explain-submit-btn').click()
+    await expect(page.getByTestId('explain-refreshed-hint')).toContainText('已重新品評此聯')
+
+    const initialScoreText = await page.getByTestId('explain-total-score').innerText()
+    const parsedInitialScore = Number.parseFloat(initialScoreText)
+    expect(parsedInitialScore).toBeLessThanOrEqual(100.0)
+
+    // (c) Reversed upper/lower couplet surfaces prominent callout + one-click swap & re-evaluation
+    const upInput = page.getByTestId('explain-up-input')
+    const downInput = page.getByTestId('explain-down-input')
+    await upInput.fill('浮世除詩盡強名')
+    await downInput.fill('暮年作吏寧長策')
+    await page.getByTestId('explain-submit-btn').click()
+
+    const tailDiag = page.getByTestId('explain-tail-diagnostic')
+    await expect(tailDiag).toBeVisible()
+    const swapBtn = tailDiag.getByTestId('explain-swap-reeval-btn')
+    await expect(swapBtn).toBeVisible()
+
+    const reversedScore = Number.parseFloat(
+      await page.getByTestId('explain-total-score').innerText()
+    )
+
+    // Click one-click swap & re-evaluate -> lines swap, tail_tone_valid restored (tail alert disappears), score recovers <= 100.0
+    await swapBtn.click()
+    await expect(upInput).toHaveValue('暮年作吏寧長策')
+    await expect(downInput).toHaveValue('浮世除詩盡強名')
+    await expect(page.getByTestId('explain-tail-diagnostic')).toHaveCount(0)
+
+    const restoredScore = Number.parseFloat(
+      await page.getByTestId('explain-total-score').innerText()
+    )
+    expect(restoredScore).toBeGreaterThan(reversedScore)
+    expect(restoredScore).toBeLessThanOrEqual(100.0)
+
+    // Remove single history item via `×`, then clear remaining history and verify persistence across reload
+    await page.getByTestId('remove-search-history-pill').first().click()
+    await expect(page.getByTestId('search-history-pill')).toHaveCount(1)
+    await page.getByTestId('clear-search-history-btn').click()
+    await expect(page.getByTestId('search-history-bar')).toHaveCount(0)
+    await page.reload()
+    await expect(page.getByTestId('search-history-bar')).toHaveCount(0)
+
+    expect(pageErrors).toEqual([])
+  })
 })

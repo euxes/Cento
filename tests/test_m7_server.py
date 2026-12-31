@@ -569,11 +569,33 @@ def test_engine(sample_db: Path) -> CentoEngine:
 # ---------------------------------------------------------------------------
 
 
-def test_store_readonly_mmap_and_missing_db_raises(sample_db: Path, tmp_path: Path) -> None:
+def test_store_readonly_mmap_and_missing_db_raises(
+    sample_db: Path,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     missing = tmp_path / "does_not_exist.sqlite"
     with pytest.raises(FileNotFoundError):
         open_ro_connection(missing)
     assert not missing.exists(), "mode=ro must NEVER create an empty SQLite file"
+
+    # Corrupt SQLite DB triggers `sqlite3.Error` warning in `_lookup_corpus_line_id` (never silently swallowed)
+    corrupt_db = tmp_path / "corrupt.sqlite"
+    corrupt_db.write_bytes(b"NOT_A_VALID_SQLITE_HEADER_BYTES")
+    bad_eng = CentoEngine(
+        db_path=corrupt_db,
+        feedback_db_path=tmp_path / "fb_corrupt.sqlite",
+        profiler=_StubProfiler(),
+        retriever=_StubRetriever(),
+        reranker=_StubReranker(),
+        scorer=_StubScorer(),
+    )
+    try:
+        with caplog.at_level("WARNING", logger="cento.server.engine"):
+            assert bad_eng._lookup_corpus_line_id("山光悅鳥性") is None
+        assert any("SQLite canonical line_id lookup failed" in rec.message for rec in caplog.records)
+    finally:
+        close_connections(corrupt_db)
 
     conn = open_ro_connection(sample_db)
     try:
@@ -833,13 +855,27 @@ async def test_api_explain_valid_and_invalid_tail_tone_critique(
     assert ok_resp.status_code == 200
     ok_data = await ok_resp.get_json()
     assert ok_data["tail_tone_valid"] is True
+    assert ok_data["roles_reversed"] is False
     assert ok_data["tail_diagnostic"] is None
     assert "反对" in ok_data["styles"]
     assert "反對" in ok_data["styles_trad"]
     assert ok_data["bonus_anti"] > 0.0
+    assert ok_data["total_score"] <= 1.0
     assert len(ok_data["char_grid"]) == 7
 
-    # Same Ping-tail couplet (`原` Ping, `來` Ping) -> reports `失对/同平仄尾` diagnostic!
+    # Reversed roles (`上平下仄`: Ping-tail in `up`, Ze-tail in `down`) -> `roles_reversed=True`!
+    rev_resp = await client.get(
+        "/api/explain",
+        query_string={"up": "心有靈犀一點通", "down": "身無彩鳳雙飛翼"},
+    )
+    assert rev_resp.status_code == 200
+    rev_data = await rev_resp.get_json()
+    assert rev_data["tail_tone_valid"] is False
+    assert rev_data["roles_reversed"] is True
+    assert rev_data["tail_diagnostic"] is not None
+    assert any(k in rev_data["tail_diagnostic"] for k in ("反置", "颠倒", "顛倒", "互換", "互换"))
+
+    # Same Ping-tail couplet (`原` Ping, `來` Ping) -> reports `失对/同平仄尾` diagnostic, `roles_reversed=False`!
     bad_tail = await client.get(
         "/api/explain",
         query_string={"up": "春風飲餞灞陵原", "down": "不盡長江滾滾來"},
@@ -847,6 +883,7 @@ async def test_api_explain_valid_and_invalid_tail_tone_critique(
     assert bad_tail.status_code == 200
     bad_data = await bad_tail.get_json()
     assert bad_data["tail_tone_valid"] is False
+    assert bad_data["roles_reversed"] is False
     assert bad_data["tail_diagnostic"] is not None
     assert "失对/同平仄尾" in bad_data["tail_diagnostic"]
     assert any("失对/同平仄尾" in d for d in bad_data["diagnostics"])
@@ -857,12 +894,48 @@ async def test_api_explain_valid_and_invalid_tail_tone_critique(
 # ---------------------------------------------------------------------------
 
 
-def test_onnx_thread_alignment() -> None:
-    expected_threads = max(1, (os.cpu_count() or 4) // 2)
-    assert default_intra_op_threads() == expected_threads
+def test_onnx_thread_alignment_and_concurrent_sqlite_pool_safety(
+    sample_db: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    half_cores = max(1, (os.cpu_count() or 4) // 2)
+    thr = default_intra_op_threads()
+    assert thr == half_cores
     opts = build_ort_session_options()
-    assert opts.intra_op_num_threads == expected_threads
+    assert opts.intra_op_num_threads == thr
     assert opts.inter_op_num_threads == 1
+    assert opts.enable_cpu_mem_arena is False
+    assert opts.enable_mem_pattern is False
+
+    # Regression for #80 [P0]: 12 concurrent worker threads mixing `_lookup_corpus_line` & `fetch_lines_meta`
+    # over the 2-slot `_BoundedRoPool` MUST NEVER trigger SQLite `API misuse` or drop canonical lookups!
+    eng = CentoEngine(
+        db_path=sample_db,
+        profiler=_StubProfiler(),
+        retriever=_StubRetriever(),
+        reranker=None,
+        scorer=_StubScorer(),
+    )
+    caplog.set_level(logging.WARNING, logger="cento.server.engine")
+    caplog.clear()
+
+    def _hammer(i: int) -> tuple[int | None, str | None, int]:
+        meta = fetch_lines_meta([0, 1, 4, 8, 13], db_path=sample_db)
+        target = "春風飲餞灞陵原" if (i % 2 == 0) else "天馬來出月支窟"
+        res = eng._lookup_corpus_line(target)
+        return (res[0] if res else None, res[1] if res else None, len(meta))
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        results = list(pool.map(_hammer, range(240)))
+
+    assert caplog.records == [], f"Unexpected SQLite concurrency warnings: {[r.message for r in caplog.records]}"
+    for i, (lid, ntxt, mlen) in enumerate(results):
+        expected_lid = 8 if (i % 2 == 0) else 13
+        assert lid == expected_lid
+        assert mlen == 5
+    eng.close()
 
 
 @pytest.mark.asyncio
@@ -1375,6 +1448,102 @@ async def test_real_fullstack_engine_anchors_when_available() -> None:
         r_jg = await client.post("/api/search", json={"query": "急管韻朱絃"})
         rr_jg = _parse_sse_body(await r_jg.get_data())[2][1]
         assert any(c["text_trad"] == "清歌凝白雪" for c in rr_jg["origin_couplets"])
+
+        # Regression E (Issue #5 & R2 [P1-3]): `<= 1.0` score cap, particle-tail conservation,
+        # and stateless COLD-CACHE `<1e-4` `/api/explain` vs `/api/search` parity (both explain-first & search-first)!
+        eng.search_cache.clear()
+        eng.profile_cache.clear()
+        ex_cold_first = await (
+            await client.get(
+                "/api/explain",
+                query_string={"up": "暮年作吏寧長策", "down": "浮世除詩盡強名"},
+            )
+        ).get_json()
+        for q_bi in ("浮世除詩盡強名", "暮年作吏寧長策"):
+            eng.search_cache.clear()
+            r_bi = await client.post("/api/search", json={"query": q_bi})
+            cands_bi = _parse_sse_body(await r_bi.get_data())[2][1]["candidates"]
+            partner_txt = "暮年作吏寧長策" if q_bi == "浮世除詩盡強名" else "浮世除詩盡強名"
+            hit_bi = next(c for c in cands_bi if c["text_trad"] == partner_txt)
+            assert abs(float(hit_bi["total_score"]) - float(ex_cold_first["total_score"])) < 1e-4
+            assert hit_bi["styles"] == ex_cold_first["styles"]
+            assert hit_bi["defects"] == ex_cold_first["defects"]
+
+        for q_check in ("鴉啼影亂天將暮", "流水落花春去也", "山光悅鳥性", "花明月暗籠輕霧", "天马来出月支窟"):
+            r_chk = await client.post("/api/search", json={"query": q_check})
+            ev_chk = _parse_sse_body(await r_chk.get_data())
+            cands_chk = ev_chk[2][1]["candidates"]
+            assert all(0.0 < float(c["total_score"]) <= 1.0 for c in cands_chk)
+            top_c = next(c for c in cands_chk if not c["is_same_poem"])
+            # Clear caches before `/api/explain` to prove strictly stateless cold-cache parity
+            # (including `烟波回想洞庭山` where `s2t` converts `烟` -> `煙` unless canonical glyph is synced)!
+            eng.search_cache.clear()
+            eng.profile_cache.clear()
+            ex_resp = await client.get(
+                "/api/explain",
+                query_string={"up": top_c["up_text_trad"], "down": top_c["down_text_trad"]},
+            )
+            ex_json = await ex_resp.get_json()
+            assert abs(float(top_c["total_score"]) - float(ex_json["total_score"])) < 1e-4
+            assert top_c["styles"] == ex_json["styles"]
+            assert top_c["defects"] == ex_json["defects"]
+            assert ex_json["roles_reversed"] is False
+
+        # Regression F (R3 `s2t` classical glyph variant parity):
+        # 1) `天馬來出月支窟 / 烟波回想洞庭山` (in-corpus `烟` vs OpenCC `煙`, both Trad & Simp explain)
+        r_tm = await client.post("/api/search", json={"query": "天馬來出月支窟"})
+        cands_tm = _parse_sse_body(await r_tm.get_data())[2][1]["candidates"]
+        yanbo_card = next(c for c in cands_tm if c["text_trad"] == "烟波回想洞庭山")
+        for up_q, dn_q in (
+            ("天馬來出月支窟", "烟波回想洞庭山"),
+            ("天马来出月支窟", "烟波回想洞庭山"),
+            ("天馬來出月支窟", "煙波回想洞庭山"),
+        ):
+            eng.search_cache.clear()
+            eng.profile_cache.clear()
+            ex_yb = await (
+                await client.get("/api/explain", query_string={"up": up_q, "down": dn_q})
+            ).get_json()
+            assert abs(float(yanbo_card["total_score"]) - float(ex_yb["total_score"])) < 1e-4
+            assert yanbo_card["styles"] == ex_yb["styles"]
+            assert yanbo_card["defects"] == ex_yb["defects"]
+            assert ex_yb["down_text_trad"] == "烟波回想洞庭山"
+
+        # 2) Simplified `花明月暗笼轻雾 / 烟淡烟浓远近秋` (`烟` -> `煙` variant fallback) & `个里灵山处处通` (`里` -> `裏`)
+        eng.search_cache.clear()
+        eng.profile_cache.clear()
+        ex_hm_simp = await (
+            await client.get(
+                "/api/explain",
+                query_string={"up": "花明月暗笼轻雾", "down": "烟淡烟浓远近秋"},
+            )
+        ).get_json()
+        eng.search_cache.clear()
+        eng.profile_cache.clear()
+        ex_hm_trad = await (
+            await client.get(
+                "/api/explain",
+                query_string={"up": "花明月暗籠輕霧", "down": "烟淡烟濃遠近秋"},
+            )
+        ).get_json()
+        assert abs(float(ex_hm_simp["total_score"]) - float(ex_hm_trad["total_score"])) < 1e-4
+        assert ex_hm_simp["styles"] == ex_hm_trad["styles"]
+        assert ex_hm_simp["defects"] == ex_hm_trad["defects"] == ["未应重字"]
+        assert STYLE_GONGDUI not in ex_hm_simp["styles"]
+        assert ex_hm_simp["down_text_trad"] == "烟淡烟濃遠近秋"
+
+        r_yd_rev = await client.post("/api/search", json={"query": "烟淡烟浓远近秋"})
+        cands_yd_rev = _parse_sse_body(await r_yd_rev.get_data())[2][1]["candidates"]
+        hm_in_rev = next((c for c in cands_yd_rev if c["text_trad"] == "花明月暗籠輕霧"), None)
+        if hm_in_rev is not None:
+            assert abs(float(hm_in_rev["total_score"]) - float(ex_hm_simp["total_score"])) < 1e-4
+            assert hm_in_rev["styles"] == ex_hm_simp["styles"]
+            assert hm_in_rev["defects"] == ex_hm_simp["defects"]
+
+        eng.profile_cache.clear()
+        geli_prof, geli_ev = eng._profile_sync("个里灵山处处通", False)
+        assert geli_prof.norm_text == "個裏靈山處處通"
+        assert geli_ev["norm_text"] == "個裏靈山處處通"
     finally:
         eng.close()
         close_connections(CORPUS_DB_PATH)
