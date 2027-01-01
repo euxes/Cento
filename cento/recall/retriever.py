@@ -32,10 +32,14 @@ from cento.constants import (
     RECALL_QUOTA_A,
     RECALL_QUOTA_B,
     RECALL_QUOTA_C,
+    SEM_BIT_ACTION_STATE,
     SEM_BIT_COLOR_LIGHT,
+    SEM_BIT_DIRECTION_LOC,
     SEM_BIT_FOOD_GEM,
     SEM_BIT_GEOGRAPHY,
     SEM_BIT_LIT_OFFICE,
+    SEM_BIT_NUMBER_MEAS,
+    SEM_BIT_SEASON_TIME,
 )
 from cento.profile.semantics import detect_prepositional_frame_slots
 from cento.recall.borrow_dict import BorrowDictionary, BorrowExpansion, get_default_borrow_dict
@@ -74,6 +78,7 @@ class RecallCandidate:
     has_neg_polarity: bool
     rhythm_id: int
     intra_topo_id: int
+    self_pair_mask: int = 0
     # Optional presentation metadata (populated by store/engine if attached)
     norm_text: str = ""
     text_trad: str = ""
@@ -99,6 +104,33 @@ class RecallBatch:
     @property
     def count(self) -> int:
         return len(self.candidates)
+
+
+def _infer_query_self_pair_recall_spec(
+    norm_text: str,
+    coarse_upos: Sequence[int],
+    sem_masks: Sequence[int],
+    raw_self_pair: Any,
+    raw_self_pair_mask: Any,
+) -> tuple[int, tuple[int, ...]]:
+    """Derive 4-bit `self_pair_mask` (`kind[2b] | front_slot[1b] | cross_tail[1b]`) and cross-slot antonym positions."""
+    from cento.scoring.defects import detect_line_self_pair
+
+    sp_info = detect_line_self_pair(norm_text, coarse_upos, sem_masks)
+    cross_ant_pos: tuple[int, ...] = tuple(sp_info["antonym_head_positions"])
+
+    if raw_self_pair_mask is not None and int(raw_self_pair_mask) > 0:
+        return int(raw_self_pair_mask) & 0x0F, cross_ant_pos
+
+    if isinstance(raw_self_pair, Mapping) and raw_self_pair.get("active"):
+        kind_str = str(raw_self_pair.get("kind", "none"))
+        k_bits = 1 if kind_str == "antonym" else (2 if kind_str == "parallel" else 0)
+        pos_set = {int(p) for p in (raw_self_pair.get("positions") or ())}
+        front_bit = 4 if {0, 1, 2, 3}.issubset(pos_set) else 0
+        other_bit = 8 if (pos_set and not front_bit) else 0
+        return (k_bits | front_bit | other_bit) & 0x0F, cross_ant_pos
+
+    return int(sp_info["mask"]) & 0x0F, cross_ant_pos
 
 
 class TriChannelRetriever:
@@ -247,6 +279,13 @@ class TriChannelRetriever:
         rhythm_id = int(_get("rhythm_id", 0))
         intra_topo_id = int(_get("intra_topo_id", 0))
         q_line_id = int(_get("line_id", -1))
+        q_sp_mask, q_sp_cross_pos = _infer_query_self_pair_recall_spec(
+            norm_text[:L],
+            coarse_upos[:L],
+            sem_masks[:L],
+            _get("self_pair"),
+            _get("self_pair_mask"),
+        )
 
         explicit_bucket = _get("target_bucket")
         explicit_role = _get("inferred_role")
@@ -309,6 +348,33 @@ class TriChannelRetriever:
                     )
                 )
 
+        # Endogenous cross-slot intra-line antonym self-pair bridge (e.g. `何人左手作右字`: `左[2] ↔ 右[5]`):
+        # broaden modifier UPOS/domain in Channel B so cross-slot antonym couplets (`前/後`, `東/西`, `新/舊`, `朝/暮`) surface!
+        if norm_text and top_k_b > 0 and len(borrows) < 2 and len(q_sp_cross_pos) == 2:
+            p_a, p_b = q_sp_cross_pos
+            if 0 <= p_a < L and 0 <= p_b < L:
+                bridge_sem = (
+                    SEM_BIT_DIRECTION_LOC
+                    | SEM_BIT_SEASON_TIME
+                    | SEM_BIT_COLOR_LIGHT
+                    | SEM_BIT_NUMBER_MEAS
+                    | SEM_BIT_ACTION_STATE
+                )
+                borrows.append(
+                    BorrowExpansion(
+                        positions=(p_a, p_b),
+                        alt_upos={
+                            p_a: 3 if coarse_upos[p_a] != 3 else 0,
+                            p_b: 3 if coarse_upos[p_b] != 3 else 0,
+                        },
+                        alt_sem_masks={
+                            p_a: int(sem_masks[p_a]) | bridge_sem,
+                            p_b: int(sem_masks[p_b]) | bridge_sem,
+                        },
+                        reason="self_pair_antonym_bridge",
+                    )
+                )
+
         effective_ka = int(top_k_a + top_k_b) if not borrows else int(top_k_a)
         effective_kb = int(top_k_b) if borrows else 0
         excl_lids: set[int] = set(int(x) for x in (feedback_spec.get("exclude_line_ids") or ())) if feedback_spec else set()
@@ -325,6 +391,7 @@ class TriChannelRetriever:
             intra_topo_id=intra_topo_id,
             inferred_role=inferred_role,
             has_neg_polarity=has_neg,
+            self_pair_mask=q_sp_mask,
             top_k_a=effective_ka + 1 + len(excl_lids),
             borrows=borrows,
             top_k_b=effective_kb,
@@ -437,6 +504,7 @@ class TriChannelRetriever:
             s_mat = sub_recs["sem_masks"][:, :L].tolist()
             rhy_negs = sub_recs["rhythm_neg"].tolist()
             topos = sub_recs["intra_topo_id"].tolist()
+            flags_list = sub_recs["flags"].tolist()
             pids = sub_recs["poem_id"].tolist()
 
             for idx_i, (lid, entry) in enumerate(items):
@@ -458,6 +526,7 @@ class TriChannelRetriever:
                         has_neg_polarity=bool(neg),
                         rhythm_id=rn & 0x3F,
                         intra_topo_id=int(topos[idx_i]),
+                        self_pair_mask=(int(flags_list[idx_i]) >> 4) & 0x0F,
                     )
                 )
 

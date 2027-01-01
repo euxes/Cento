@@ -15,6 +15,7 @@ Profiles all ~2.58M 5/7-char Canonical Traditional lines in `data/processed/corp
    - `neg_flag[N] uint8`
    - `rhythm_id[N] uint8`
    - `intra_topo_id[N] uint8`
+   - `self_pair[N] uint8`
    - `sem_masks[N, 7] uint16`
    - `lengths[N] uint8`
    - `poem_ids[N] int32`
@@ -24,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -44,7 +46,7 @@ from cento.constants import (
     TONE_BIT_Z,
     TONE_TO_BITS,
 )
-from cento.profile.profiler import compute_intra_topo
+from cento.profile.profiler import compute_intra_topo, detect_self_pair
 from cento.profile.rhyme import DEFAULT_PINGSHUI_PATH, DEFAULT_PRIORS_PATH, PingshuiRhymeTable
 from cento.profile.semantics import ClassicalSemantics
 from cento.profile.upos import (
@@ -190,6 +192,7 @@ def build_corpus_profiles(
     neg_flag = np.zeros(N, dtype=np.uint8)
     rhythm_id = np.zeros(N, dtype=np.uint8)
     intra_topo_id = np.zeros(N, dtype=np.uint8)
+    self_pair = np.zeros(N, dtype=np.uint8)
     sem_masks = np.zeros((N, 7), dtype=np.uint16)
     lengths = np.zeros(N, dtype=np.uint8)
     poem_ids = np.zeros(N, dtype=np.int32)
@@ -356,25 +359,56 @@ def build_corpus_profiles(
         print(f"  [{L}-char DONE] {M:,} lines in {tot_dt:.1f}s ({M/max(1e-6, tot_dt):,.0f} combined lines/s)", flush=True)
         return preds_out
 
+    def _texts_sha1(texts: list[str]) -> str:
+        h = hashlib.sha1()
+        for t in texts:
+            h.update(t.encode("utf-8"))
+            h.update(b"\n")
+        return h.hexdigest()
+
     cache_p5 = out_dir / "raw_upos_preds_5.npy"
     cache_p7 = out_dir / "raw_upos_preds_7.npy"
-    if limit is None and cache_p5.is_file() and cache_p7.is_file():
+    cache_meta_path = out_dir / "raw_upos_cache_meta.json"
+    sha1_5 = _texts_sha1(unique_5)
+    sha1_7 = _texts_sha1(unique_7)
+    cache_meta: dict[str, str] = {}
+    if cache_meta_path.is_file():
+        try:
+            cache_meta = json.loads(cache_meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            cache_meta = {}
+
+    if limit is None and cache_p5.is_file() and cache_meta.get("sha1_5") == sha1_5:
         cached_5 = np.load(cache_p5)
-        cached_7 = np.load(cache_p7)
-        if cached_5.shape == (len(unique_5), 5) and cached_7.shape == (len(unique_7), 7):
-            print("[M2 batch_build] Reusing cached raw 83-class UPOS predictions!", flush=True)
-            preds_5, preds_7 = cached_5, cached_7
+        if cached_5.shape == (len(unique_5), 5):
+            print("[M2 batch_build] Reusing SHA1-verified cached 5-char raw UPOS predictions!", flush=True)
+            preds_5 = cached_5
         else:
             preds_5 = _infer_unique_group(unique_5, 5)
-            preds_7 = _infer_unique_group(unique_7, 7)
             np.save(cache_p5, preds_5)
-            np.save(cache_p7, preds_7)
     else:
         preds_5 = _infer_unique_group(unique_5, 5)
-        preds_7 = _infer_unique_group(unique_7, 7)
         if limit is None:
             np.save(cache_p5, preds_5)
+
+    if limit is None and cache_p7.is_file() and cache_meta.get("sha1_7") == sha1_7:
+        cached_7 = np.load(cache_p7)
+        if cached_7.shape == (len(unique_7), 7):
+            print("[M2 batch_build] Reusing SHA1-verified cached 7-char raw UPOS predictions!", flush=True)
+            preds_7 = cached_7
+        else:
+            preds_7 = _infer_unique_group(unique_7, 7)
             np.save(cache_p7, preds_7)
+    else:
+        preds_7 = _infer_unique_group(unique_7, 7)
+        if limit is None:
+            np.save(cache_p7, preds_7)
+
+    if limit is None:
+        cache_meta_path.write_text(
+            json.dumps({"sha1_5": sha1_5, "sha1_7": sha1_7}, indent=2) + "\n",
+            encoding="utf-8",
+        )
 
     # Free GPU memory promptly if PyTorch model was loaded
     if model is not None:
@@ -387,7 +421,7 @@ def build_corpus_profiles(
     t_dec = time.perf_counter()
 
     def _decode_unique_features(texts: list[str], preds: np.ndarray, L: int) -> tuple[
-        np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
+        np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
     ]:
         M = len(texts)
         u_upos = np.full((M, 7), 11, dtype=np.uint8)
@@ -395,24 +429,27 @@ def build_corpus_profiles(
         u_neg = np.zeros(M, dtype=np.uint8)
         u_rhy = np.zeros(M, dtype=np.uint8)
         u_topo = np.zeros(M, dtype=np.uint8)
+        u_sp = np.zeros(M, dtype=np.uint8)
         u_sem = np.zeros((M, 7), dtype=np.uint16)
 
         for idx_u, txt in enumerate(texts):
             res = decode_upos_sequence(txt, preds[idx_u], id2label)
             s_masks = semantics.compute_line_sem_masks(txt, res)
             _, tid = compute_intra_topo(txt)
+            sp_code, _ = detect_self_pair(txt, res.word_spans, res.coarse_upos, s_masks, res.func_mask)
 
             u_upos[idx_u, :L] = res.coarse_upos
             u_func[idx_u] = int(res.func_mask)
             u_neg[idx_u] = 1 if res.has_neg_polarity else 0
             u_rhy[idx_u] = res.rhythm_id
             u_topo[idx_u] = tid
+            u_sp[idx_u] = sp_code
             u_sem[idx_u, :L] = s_masks
 
-        return u_upos, u_func, u_neg, u_rhy, u_topo, u_sem
+        return u_upos, u_func, u_neg, u_rhy, u_topo, u_sp, u_sem
 
-    u5_upos, u5_func, u5_neg, u5_rhy, u5_topo, u5_sem = _decode_unique_features(unique_5, preds_5, 5)
-    u7_upos, u7_func, u7_neg, u7_rhy, u7_topo, u7_sem = _decode_unique_features(unique_7, preds_7, 7)
+    u5_upos, u5_func, u5_neg, u5_rhy, u5_topo, u5_sp, u5_sem = _decode_unique_features(unique_5, preds_5, 5)
+    u7_upos, u7_func, u7_neg, u7_rhy, u7_topo, u7_sp, u7_sem = _decode_unique_features(unique_7, preds_7, 7)
 
     mask_5 = lengths == 5
     mask_7 = ~mask_5
@@ -424,6 +461,7 @@ def build_corpus_profiles(
     neg_flag[mask_5] = u5_neg[idx_5]
     rhythm_id[mask_5] = u5_rhy[idx_5]
     intra_topo_id[mask_5] = u5_topo[idx_5]
+    self_pair[mask_5] = u5_sp[idx_5]
     sem_masks[mask_5] = u5_sem[idx_5]
 
     coarse_upos[mask_7] = u7_upos[idx_7]
@@ -431,6 +469,7 @@ def build_corpus_profiles(
     neg_flag[mask_7] = u7_neg[idx_7]
     rhythm_id[mask_7] = u7_rhy[idx_7]
     intra_topo_id[mask_7] = u7_topo[idx_7]
+    self_pair[mask_7] = u7_sp[idx_7]
     sem_masks[mask_7] = u7_sem[idx_7]
 
     print(f"[M2 batch_build] Decoded & scattered all {N:,} profiles in {time.perf_counter()-t_dec:.2f}s")
@@ -443,6 +482,7 @@ def build_corpus_profiles(
         "neg_flag": neg_flag,
         "rhythm_id": rhythm_id,
         "intra_topo_id": intra_topo_id,
+        "self_pair": self_pair,
         "sem_masks": sem_masks,
         "lengths": lengths,
         "poem_ids": poem_ids,

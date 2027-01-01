@@ -1,18 +1,32 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import type { ExplainResponse, ScoredCandidate, ScriptMode } from '../types'
+import type {
+  CharGridCell,
+  ExplainResponse,
+  ProfileEvent,
+  ScoredCandidate,
+  ScriptMode,
+} from '../types'
 import { fetchExplain } from '../utils/api'
 import {
   computeFormulaTerms,
   EXPLAIN_PRESETS,
+  formatBorrowNoteEntry,
+  formatCadenceBadge,
+  formatDefectBadge,
   formatPoeticTag,
   formatRelationBadge,
   formatScorePoints,
+  formatSelfPairBadge,
   formatTierLabel,
   formatTierTitle,
+  formatWordCapsule,
   humanizeDiagnostic,
   isSuspectDefect,
+  parseCadenceBreaks,
   relationBadgeKind,
+  resolveTriLayerInfo,
+  resolveUposMatchInfo,
   uiText,
   validateCoupletPairInput,
 } from '../utils/poetics'
@@ -244,6 +258,43 @@ const alreadyInBasket = computed(() => {
   return props.isSavedFn(result.value.up_text_trad, result.value.down_text_trad)
 })
 
+const explainCadenceBreaks = computed<number[]>(() => {
+  const up = result.value?.up_profile
+  if (!up) return []
+  return parseCadenceBreaks(up.rhythm_str, up.segments)
+})
+
+const explainCadenceRows = computed(() => {
+  const r = result.value
+  if (!r) return []
+  const buildRow = (labelTrad: string, labelSimp: string, p?: ProfileEvent) => {
+    if (!p) return null
+    const cadence = formatCadenceBadge(p, props.script)
+    const selfPair = formatSelfPairBadge(p.self_pair, props.script)
+    const capsules = (p.words || []).map((w) => formatWordCapsule(w, props.script))
+    if (!cadence && !selfPair && capsules.length === 0) return null
+    return {
+      sideLabel: uiText(labelTrad, labelSimp, props.script),
+      cadence,
+      selfPair,
+      capsules,
+    }
+  }
+  return [
+    buildRow('上聯', '上联', r.up_profile),
+    buildRow('下聯', '下联', r.down_profile),
+  ].filter((x): x is NonNullable<typeof x> => x !== null)
+})
+
+const triLayer = computed(() => {
+  if (!result.value) return null
+  return resolveTriLayerInfo(result.value)
+})
+
+function cellUposInfo(cell: CharGridCell) {
+  return resolveUposMatchInfo(cell, props.script)
+}
+
 function relationBadgeClass(tag: string): string {
   const kind = relationBadgeKind(tag)
   if (kind === 'same-class' || kind === 'topo') return 'poetic-badge badge-style'
@@ -404,7 +455,7 @@ function relationBadgeClass(tag: string): string {
               :class="isSuspectDefect(df) ? 'badge-suspect' : 'badge-defect'"
               data-testid="explain-badge-defect"
             >
-              {{ formatPoeticTag(df, script) }}
+              {{ formatDefectBadge(df, script, result) }}
             </span>
           </div>
         </div>
@@ -445,7 +496,84 @@ function relationBadgeClass(tag: string): string {
           :cells="result.char_grid"
           :script="script"
           candidate-role="pair"
+          :defects="result.defects"
+          :defect-details="result.defect_details"
+          :cadence-breaks="explainCadenceBreaks"
         />
+
+        <!-- Upper & Lower Cadence, Phrase Capsules & Self-Pair Strip -->
+        <div
+          v-if="explainCadenceRows.length > 0"
+          class="couplet-cadence-box"
+          data-testid="explain-cadence-box"
+        >
+          <div
+            v-for="(row, rIdx) in explainCadenceRows"
+            :key="`ex-cad-${rIdx}`"
+            class="couplet-cadence-line"
+          >
+            <strong style="color: var(--text-secondary)">{{ row.sideLabel }}</strong>
+            <span
+              v-if="row.cadence"
+              class="cadence-pill"
+              :title="row.cadence.title"
+            >
+              {{ row.cadence.label }}
+            </span>
+            <span v-if="row.selfPair" class="self-pair-badge">
+              {{ row.selfPair }}
+            </span>
+            <template v-for="(cap, cIdx) in row.capsules" :key="`excap-${rIdx}-${cIdx}`">
+              <span v-if="cIdx > 0" class="word-capsule-sep" aria-hidden="true">·</span>
+              <span class="word-capsule">
+                <span class="word-capsule-hanzi">{{ cap.text }}</span>
+                <span class="word-capsule-tag">（{{ cap.tag }}）</span>
+              </span>
+            </template>
+          </div>
+        </div>
+
+        <!-- F / S / ρ Three-Layer Poetics Commentary (對格三層品析) -->
+        <div
+          v-if="triLayer"
+          style="margin-top: 10px"
+          data-testid="explain-tri-layer-card"
+        >
+          <div style="font-size: 0.79rem; font-weight: 700; margin-bottom: 5px; color: var(--text-primary)">
+            {{ uiText('對格三層品析', '对格三层品析', script) }}
+          </div>
+          <div class="tri-layer-list">
+            <div class="tri-layer-row" data-testid="explain-tri-layer-form">
+              <span class="tri-layer-label">{{ uiText('形式對齊', '形式对齐', script) }}</span>
+              <span>{{ script === 'trad' ? triLayer.form_trad : triLayer.form_simp }}</span>
+            </div>
+            <div class="tri-layer-row" data-testid="explain-tri-layer-relation">
+              <span class="tri-layer-label">{{ uiText('句間意脈', '句间意脉', script) }}</span>
+              <span>{{ script === 'trad' ? triLayer.relation_trad : triLayer.relation_simp }}</span>
+            </div>
+            <div class="tri-layer-row" data-testid="explain-tri-layer-reading">
+              <span class="tri-layer-label">{{ uiText('字義取讀', '字义取读', script) }}</span>
+              <span>{{ script === 'trad' ? triLayer.reading_trad : triLayer.reading_simp }}</span>
+            </div>
+          </div>
+
+          <div
+            v-if="triLayer.borrow_notes && triLayer.borrow_notes.length > 0"
+            class="borrow-notes-box"
+            data-testid="explain-borrow-notes"
+          >
+            <div class="borrow-notes-heading">
+              {{ uiText('借對雙讀析義（語境本義 ↔ 借音／借義支）', '借对双读析义（语境本义 ↔ 借音／借义支）', script) }}
+            </div>
+            <div
+              v-for="(bn, bIdx) in triLayer.borrow_notes"
+              :key="`ex-bn-${bIdx}`"
+            >
+              <strong>{{ formatBorrowNoteEntry(bn, result, script).prefix }}</strong>
+              <span>{{ formatBorrowNoteEntry(bn, result, script).body }}</span>
+            </div>
+          </div>
+        </div>
 
         <!-- Humanized Bilingual Poetic Commentary -->
         <div
@@ -493,16 +621,52 @@ function relationBadgeClass(tag: string): string {
                   : `${cell.up_label_simp} · ${cell.down_label_simp}`
               }}
             </span>
-            <span
-              v-if="cell.relation_tag"
-              :class="relationBadgeClass(cell.relation_tag)"
-            >
-              {{ formatRelationBadge(cell, script) }}
-            </span>
-            <span v-else style="font-size: 0.73rem; color: var(--text-muted); white-space: nowrap">
-              {{ cell.upos_match ? uiText('詞性相稱', '词性相称', script) : '—' }}
-            </span>
+            <div style="display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; justify-content: flex-end">
+              <template v-if="cell.relation_tag">
+                <span
+                  v-if="cellUposInfo(cell).level === 'broad'"
+                  class="poetic-badge badge-broad-upos"
+                  data-testid="explain-upos-match-badge"
+                >
+                  {{ cellUposInfo(cell).label }}
+                </span>
+                <span :class="relationBadgeClass(cell.relation_tag)">
+                  {{ formatRelationBadge(cell, script) }}
+                </span>
+              </template>
+              <span
+                v-else-if="cellUposInfo(cell).level === 'broad'"
+                class="poetic-badge badge-broad-upos"
+                data-testid="explain-upos-match-badge"
+              >
+                {{ cellUposInfo(cell).label }}
+              </span>
+              <span
+                v-else-if="cellUposInfo(cell).level === 'exact'"
+                class="poetic-badge badge-exact-upos"
+                data-testid="explain-upos-match-badge"
+              >
+                {{ cellUposInfo(cell).label }}
+              </span>
+              <span
+                v-else
+                style="font-size: 0.73rem; color: var(--text-muted); white-space: nowrap"
+                data-testid="explain-upos-match-badge"
+              >
+                {{ cellUposInfo(cell).label }}
+              </span>
+            </div>
           </div>
+        </div>
+
+        <div class="poetic-caliber-note" data-testid="explain-gongdui-caliber-note">
+          {{
+            uiText(
+              '註：嚴整「工對」須字位詞品與短語意節兩相勻稱；動、形謂詞或通名、專名跨品相偶者（標淡琥珀色「通對」），悉歸「寬對」通融之格。',
+              '注：严整“工对”须字位词品与短语意节两相匀称；动、形谓词或通名、专名跨品相偶者（标淡琥珀色“通对”），悉归“宽对”通融之格。',
+              script
+            )
+          }}
         </div>
 
         <div style="margin-top: 10px; display: flex; justify-content: flex-end">

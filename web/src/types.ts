@@ -33,6 +33,25 @@ export interface ProfileChar {
   sem_classes_simp: string[]
 }
 
+export interface ProfileWord {
+  span: [number, number]
+  text_trad: string
+  text_simp: string
+  upos: string
+  upos_label_trad: string
+  upos_label_simp: string
+  structure_trad: string
+  structure_simp: string
+}
+
+export interface SelfPairInfo {
+  active: boolean
+  kind: 'none' | 'antonym' | 'parallel'
+  label_trad: string
+  label_simp: string
+  positions: number[]
+}
+
 export interface ProfileEvent {
   query_raw: string
   norm_text: string
@@ -50,6 +69,9 @@ export interface ProfileEvent {
   intra_topo_id: number
   latency_ms: number
   chars: ProfileChar[]
+  words?: ProfileWord[]
+  segments?: string[]
+  self_pair?: SelfPairInfo
 }
 
 export interface RecallPreviewItem {
@@ -74,6 +96,8 @@ export interface RecallEvent {
   preview_top10: RecallPreviewItem[]
 }
 
+export type UposMatchLevel = 'exact' | 'broad' | 'mismatch'
+
 export interface CharGridCell {
   pos: number
   up_char_trad: string
@@ -87,6 +111,10 @@ export interface CharGridCell {
   down_label_trad: string
   down_label_simp: string
   upos_match: boolean
+  upos_match_level?: UposMatchLevel
+  upos_match_label_trad?: string
+  upos_match_label_simp?: string
+  repeat_conflict?: boolean
   sem_match: boolean
   up_tone: string
   down_tone: string
@@ -97,6 +125,35 @@ export interface CharGridCell {
   relation_tag: '#' | '=' | '↔' | '⟳' | '虚字' | '虛字' | string
   relation_label_trad: string
   relation_label_simp: string
+}
+
+export interface DefectDetail {
+  code: string
+  badge_trad: string
+  badge_simp: string
+  chars_trad: string
+  chars_simp: string
+  up_positions: number[]
+  down_positions: number[]
+}
+
+export interface TriLayerBorrowNote {
+  pos: number
+  side: 'up' | 'down'
+  char_trad: string
+  char_simp: string
+  note_trad: string
+  note_simp: string
+}
+
+export interface TriLayerInfo {
+  form_trad: string
+  form_simp: string
+  relation_trad: string
+  relation_simp: string
+  reading_trad: string
+  reading_simp: string
+  borrow_notes: TriLayerBorrowNote[]
 }
 
 export interface ScoredCandidate {
@@ -127,8 +184,11 @@ export interface ScoredCandidate {
   styles_trad?: string[]
   defects: string[]
   defects_trad?: string[]
+  defect_details?: DefectDetail[]
+  tri_layer?: TriLayerInfo
   is_same_poem: boolean
   is_origin_couplet?: boolean
+  origin_is_parallel?: boolean
   feedback_verdict?: 'up' | 'down' | null
   has_variant: boolean
   char_grid: CharGridCell[]

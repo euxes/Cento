@@ -6,7 +6,7 @@ Single source of truth shared across M7 endpoints (`/api/search`, `/api/explain`
 
 from __future__ import annotations
 
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 from cento.constants import TAG_DISPLAY_TRAD, VALID_LENGTHS
 
@@ -177,6 +177,25 @@ class ProfileCharDict(TypedDict):
     sem_classes_simp: list[str]
 
 
+class ProfileWordDict(TypedDict):
+    span: list[int]
+    text_trad: str
+    text_simp: str
+    upos: str
+    upos_label_trad: str
+    upos_label_simp: str
+    structure_trad: str
+    structure_simp: str
+
+
+class SelfPairDict(TypedDict):
+    active: bool
+    kind: Literal["none", "antonym", "parallel"]
+    label_trad: str
+    label_simp: str
+    positions: list[int]
+
+
 class ProfileEventDict(TypedDict):
     query_raw: str
     norm_text: str
@@ -194,6 +213,9 @@ class ProfileEventDict(TypedDict):
     intra_topo_id: int
     latency_ms: float
     chars: list[ProfileCharDict]
+    words: NotRequired[list[ProfileWordDict]]
+    segments: NotRequired[list[str]]
+    self_pair: NotRequired[SelfPairDict]
 
 
 class RecallPreviewItemDict(TypedDict):
@@ -231,6 +253,10 @@ class CharGridCellDict(TypedDict):
     down_label_trad: str
     down_label_simp: str
     upos_match: bool
+    upos_match_level: Literal["exact", "broad", "mismatch"]
+    upos_match_label_trad: Literal["詞性相稱", "謂詞通對", "名物通對", "虛詞通對", "—"]
+    upos_match_label_simp: Literal["词性相称", "谓词通对", "名物通对", "虚词通对", "—"]
+    repeat_conflict: bool
     sem_match: bool
     up_tone: str
     down_tone: str
@@ -241,6 +267,35 @@ class CharGridCellDict(TypedDict):
     relation_tag: str
     relation_label_trad: str
     relation_label_simp: str
+
+
+class DefectDetailDict(TypedDict):
+    code: str
+    badge_trad: str
+    badge_simp: str
+    chars_trad: str
+    chars_simp: str
+    up_positions: list[int]
+    down_positions: list[int]
+
+
+class BorrowNoteDict(TypedDict):
+    pos: int
+    side: Literal["up", "down"]
+    char_trad: str
+    char_simp: str
+    note_trad: str
+    note_simp: str
+
+
+class TriLayerDict(TypedDict):
+    form_trad: str
+    form_simp: str
+    relation_trad: str
+    relation_simp: str
+    reading_trad: str
+    reading_simp: str
+    borrow_notes: list[BorrowNoteDict]
 
 
 class ScoredCandidateDict(TypedDict, total=False):
@@ -271,8 +326,11 @@ class ScoredCandidateDict(TypedDict, total=False):
     styles_trad: list[str]
     defects: list[str]
     defects_trad: list[str]
+    defect_details: list[DefectDetailDict]
+    tri_layer: TriLayerDict
     is_same_poem: bool
     is_origin_couplet: bool
+    origin_is_parallel: bool
     feedback_verdict: Literal["up", "down"] | None
     has_variant: bool
     char_grid: list[CharGridCellDict]

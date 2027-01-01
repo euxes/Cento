@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -147,18 +148,103 @@ def ensure_wikisource_lvsui(out_path: Path, force: bool = False) -> dict[str, ob
     return {"volumes": 49, "sha256": sha256_file(out_path)}
 
 
+REQUIRED_BERT_CCPOEM_FILES: tuple[str, ...] = (
+    "config.json",
+    "pytorch_model.bin",
+    "vocab.txt",
+)
+
+
+def _has_root_bert_ccpoem_files(target_dir: Path) -> tuple[bool, list[str]]:
+    """Strictly verify all mandatory `BERT_CCPoem_v1` files exist directly at `target_dir` root."""
+    if not target_dir.is_dir():
+        return False, list(REQUIRED_BERT_CCPOEM_FILES)
+    missing = [name for name in REQUIRED_BERT_CCPOEM_FILES if not (target_dir / name).is_file()]
+    return len(missing) == 0, missing
+
+
+def _normalize_bert_ccpoem_dir(target_dir: Path) -> None:
+    """Flatten nested `BERT_CCPoem_v1/BERT_CCPoem_v1/` layouts into `target_dir` root and purge `__MACOSX/`."""
+    if not target_dir.is_dir():
+        return
+
+    # 1. Purge macOS zip metadata folders and AppleDouble sidecar files
+    for macosx_dir in sorted(target_dir.rglob("__MACOSX"), key=lambda p: len(p.parts), reverse=True):
+        if macosx_dir.is_dir():
+            shutil.rmtree(macosx_dir, ignore_errors=True)
+    for junk in list(target_dir.rglob(".DS_Store")) + list(target_dir.rglob("._*")):
+        if junk.is_file() or junk.is_symlink():
+            junk.unlink(missing_ok=True)
+
+    root_ok, _ = _has_root_bert_ccpoem_files(target_dir)
+    if not root_ok:
+        # Locate shallowest nested subdirectory containing the complete BERT_CCPoem_v1 checkpoint
+        candidate_dirs: list[Path] = []
+        for cfg_path in target_dir.rglob("config.json"):
+            parent = cfg_path.parent
+            if parent != target_dir and "__MACOSX" not in parent.parts:
+                sub_ok, _ = _has_root_bert_ccpoem_files(parent)
+                if sub_ok:
+                    candidate_dirs.append(parent)
+        candidate_dirs.sort(key=lambda p: (len(p.parts), str(p)))
+
+        if candidate_dirs:
+            nested_dir = candidate_dirs[0]
+            staging_dir = target_dir / ".ccpoem_flatten_staging"
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir)
+            staging_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                for item in list(nested_dir.iterdir()):
+                    shutil.move(str(item), str(staging_dir / item.name))
+
+                # Remove emptied nested directory chain up to `target_dir`
+                cur = nested_dir
+                while cur != target_dir and cur.is_dir():
+                    try:
+                        cur.rmdir()
+                    except OSError:
+                        break
+                    cur = cur.parent
+
+                for item in list(staging_dir.iterdir()):
+                    dest = target_dir / item.name
+                    if dest.exists():
+                        if dest.is_dir() and not dest.is_symlink():
+                            shutil.rmtree(dest)
+                        else:
+                            dest.unlink()
+                    shutil.move(str(item), str(dest))
+            finally:
+                if staging_dir.exists():
+                    shutil.rmtree(staging_dir, ignore_errors=True)
+
+    # Clean up any leftover empty nested `BERT_CCPoem_v1` directory after in-place repair
+    nested_same_name = target_dir / target_dir.name
+    if nested_same_name.is_dir():
+        for junk in list(nested_same_name.rglob(".DS_Store")) + list(nested_same_name.rglob("._*")):
+            junk.unlink(missing_ok=True)
+        try:
+            nested_same_name.rmdir()
+        except OSError:
+            pass
+
+
 def ensure_bert_ccpoem(target_dir: Path, force: bool = False) -> dict[str, object]:
-    """Ensure THUNLP `BERT_CCPoem_v1` academic weights exist locally under `data/external/`."""
-    vocab_candidates = list(target_dir.rglob("vocab.txt")) if target_dir.is_dir() else []
-    weight_candidates = list(target_dir.rglob("pytorch_model.bin")) if target_dir.is_dir() else []
-    if not force and vocab_candidates and weight_candidates:
+    """Ensure THUNLP `BERT_CCPoem_v1` academic weights exist directly under `target_dir` root."""
+    _normalize_bert_ccpoem_dir(target_dir)
+    root_ok, missing = _has_root_bert_ccpoem_files(target_dir)
+    if not force and root_ok:
         print(f"[OK] BERT_CCPoem_v1 verified at {target_dir}")
-        return {"vocab_sha256": sha256_file(vocab_candidates[0])}
+        return {
+            "vocab_sha256": sha256_file(target_dir / "vocab.txt"),
+            "config_sha256": sha256_file(target_dir / "config.json"),
+        }
 
     target_dir.mkdir(parents=True, exist_ok=True)
     zip_path = target_dir.parent / "BERT_CCPoem_v1.zip"
     if force or not zip_path.is_file():
-        print(f"[DOWNLOAD] Downloading {BERT_CCPoem_URL if False else BERT_CCPOEM_URL} ...")
+        print(f"[DOWNLOAD] Downloading {BERT_CCPOEM_URL} ...")
         with httpx.stream(
             "GET", BERT_CCPOEM_URL, headers={"User-Agent": USER_AGENT}, follow_redirects=True, timeout=180.0
         ) as r:
@@ -171,10 +257,17 @@ def ensure_bert_ccpoem(target_dir: Path, force: bool = False) -> dict[str, objec
     with zipfile.ZipFile(zip_path, "r") as zf:
         zf.extractall(target_dir)
 
-    vocab_candidates = list(target_dir.rglob("vocab.txt"))
-    if not vocab_candidates:
-        raise RuntimeError(f"BERT_CCPoem_v1 extraction failed: vocab.txt missing under {target_dir}")
-    return {"vocab_sha256": sha256_file(vocab_candidates[0])}
+    _normalize_bert_ccpoem_dir(target_dir)
+    root_ok, missing = _has_root_bert_ccpoem_files(target_dir)
+    if not root_ok:
+        raise RuntimeError(
+            f"BERT_CCPoem_v1 extraction/verification failed at {target_dir}: "
+            f"missing root files {missing} (expected directly under {target_dir})"
+        )
+    return {
+        "vocab_sha256": sha256_file(target_dir / "vocab.txt"),
+        "config_sha256": sha256_file(target_dir / "config.json"),
+    }
 
 
 def main() -> int:

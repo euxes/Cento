@@ -426,3 +426,117 @@ def test_issue5_tail_particle_topo_row0_and_modifier_head_symmetry() -> None:
         assert int(ia_mod[0]) == 3
     finally:
         scanner.close()
+
+
+def test_v040_self_pair_32b_packing_recall_boost_and_controlled_mc_borrows(tmp_path: Path) -> None:
+    from cento.constants import SEM_BIT_DIRECTION_LOC, SEM_BIT_FLORA, SEM_BIT_FOOD_GEM
+
+    # 1. Verify 32B `self_pair.npy` packing into `flags` high nibble & O(1) roundtrip
+    p_dir = tmp_path / "prof_sp"
+    b_dir = tmp_path / "buck_sp"
+    p_dir.mkdir()
+    b_dir.mkdir()
+
+    N = 4
+    np.save(p_dir / "lengths.npy", np.array([7, 7, 7, 7], dtype=np.uint8))
+    np.save(p_dir / "tone_bits.npy", np.tile(np.array([1, 1, 2, 2, 2, 1, 1], dtype=np.uint8), (N, 1)))
+    np.save(p_dir / "coarse_upos.npy", np.tile(np.array([0, 3, 0, 3, 2, 3, 0], dtype=np.uint8), (N, 1)))
+    np.save(p_dir / "func_mask.npy", np.zeros(N, dtype=np.uint8))
+    np.save(p_dir / "neg_flag.npy", np.zeros(N, dtype=np.uint8))
+    np.save(p_dir / "rhythm_id.npy", np.full(N, 8, dtype=np.uint8))
+    np.save(p_dir / "intra_topo_id.npy", np.array([0, 0, 0, 3], dtype=np.uint8))
+    np.save(p_dir / "sem_masks.npy", np.tile(np.array([1, 2048, 1, 2048, 32768, 2048, 1], dtype=np.uint16), (N, 1)))
+    np.save(p_dir / "poem_ids.npy", np.arange(N, dtype=np.int32))
+    # Row 0: no self-pair (0); Row 1: front parallel self-pair (2|4=6); Row 2: front antonym self-pair (1|4=5); Row 3: single-side repeat
+    np.save(p_dir / "self_pair.npy", np.array([0, 6, 5, 0], dtype=np.uint8))
+
+    build_structural_buckets(profiles_dir=p_dir, buckets_dir=b_dir)
+    recs = np.load(b_dir / "7_P_records.npy")
+    assert recs.dtype.itemsize == 32
+    assert unpack_record_profile(recs[0])["self_pair_mask"] == 0
+    assert unpack_record_profile(recs[1])["self_pair_mask"] == 6
+    assert unpack_record_profile(recs[2])["self_pair_mask"] == 5
+
+    ret = TriChannelRetriever(buckets_dir=b_dir, enable_channel_c=False)
+    try:
+        batch = ret.retrieve(
+            {
+                "norm_text": "花明月暗籠輕霧",
+                "length": 7,
+                "inferred_role": "up",
+                "target_bucket": "7_P",
+                "tone_bits": (1, 1, 2, 2, 1, 1, 2),
+                "coarse_upos": (0, 3, 0, 3, 2, 3, 0),
+                "sem_masks": (8, 2048, 1, 2048, 32768, 32768, 1),
+                "func_mask": 0,
+                "rhythm_id": 8,
+                "intra_topo_id": 0,
+            }
+        )
+        ordered_lids = [c.line_id for c in batch.candidates]
+        # Antonym self-pair (Row 2) > Parallel self-pair (Row 1) > Non-self-pair (Row 0) > Unmatched repeat (Row 3)
+        assert ordered_lids == [2, 1, 0, 3]
+
+        # Cross-slot antonym self-pair (`何人左手作右字`) activates `self_pair_antonym_bridge` in Channel B!
+        batch_cross = ret.retrieve(
+            {
+                "norm_text": "何人左手作右字",
+                "length": 7,
+                "inferred_role": "up",
+                "target_bucket": "7_P",
+                "tone_bits": (1, 1, 2, 2, 2, 2, 2),
+                "coarse_upos": (6, 0, 0, 0, 2, 0, 0),
+                "sem_masks": (0, 256, SEM_BIT_DIRECTION_LOC, 256, 32768, SEM_BIT_DIRECTION_LOC, 512),
+                "func_mask": 0,
+                "rhythm_id": 8,
+                "intra_topo_id": 0,
+            }
+        )
+        assert any(b.reason == "self_pair_antonym_bridge" for b in batch_cross.active_borrows)
+    finally:
+        ret.close()
+
+    # 2. Controlled Middle-Chinese homophone borrows (`珠→朱` vs `白`, `楊→羊` vs `雞`, NO false borrow on tail `翠/清`)
+    bd = BorrowDictionary()
+    hits_zhu = bd.detect_pair_borrows(
+        "馬驕珠汗落",
+        "胡舞白題斜",
+        (SEM_BIT_FAUNA, 32768, SEM_BIT_FOOD_GEM | SEM_BIT_COLOR_LIGHT, 256, 32768),
+        (8192, 32768, SEM_BIT_COLOR_LIGHT, 32768, 4096),
+    )
+    assert 2 in hits_zhu and (hits_zhu[2] & SEM_BIT_COLOR_LIGHT) != 0
+    notes_zhu = bd.describe_pair_borrows(
+        "馬驕珠汗落",
+        "胡舞白題斜",
+        (SEM_BIT_FAUNA, 32768, SEM_BIT_FOOD_GEM | SEM_BIT_COLOR_LIGHT, 256, 32768),
+        (8192, 32768, SEM_BIT_COLOR_LIGHT, 32768, 4096),
+        hits_zhu,
+    )
+    assert len(notes_zhu) == 1 and notes_zhu[0]["pos"] == 2 and notes_zhu[0]["side"] == "up"
+    assert "朱" in notes_zhu[0]["note_trad"] and "章母虞韻" in notes_zhu[0]["note_trad"]
+
+    hits_yang = bd.detect_pair_borrows(
+        "廚人具雞黍",
+        "稚子摘楊梅",
+        (32, 256, 32768, SEM_BIT_FAUNA, SEM_BIT_FOOD_GEM),
+        (1024, 256, 32768, SEM_BIT_FLORA, SEM_BIT_FOOD_GEM),
+    )
+    assert 3 in hits_yang and (hits_yang[3] & SEM_BIT_FAUNA) != 0
+    notes_yang = bd.describe_pair_borrows(
+        "廚人具雞黍",
+        "稚子摘楊梅",
+        (32, 256, 32768, SEM_BIT_FAUNA, SEM_BIT_FOOD_GEM),
+        (1024, 256, 32768, SEM_BIT_FLORA, SEM_BIT_FOOD_GEM),
+        hits_yang,
+    )
+    assert len(notes_yang) == 1 and notes_yang[0]["pos"] == 3 and notes_yang[0]["side"] == "down"
+    assert "羊" in notes_yang[0]["note_trad"] and "以母陽韻" in notes_yang[0]["note_trad"]
+
+    # Sentence-final `翠 / 清` MUST NOT trigger false homophone borrow
+    hits_dumu = bd.detect_pair_borrows(
+        "千里暮山重疊翠",
+        "一溪寒水淺深清",
+        (1024, 1024, 5, 2, 32768, 32768, SEM_BIT_COLOR_LIGHT),
+        (1024, 1026, 32768, 2, 32768, 32768, SEM_BIT_COLOR_LIGHT | 32768),
+    )
+    assert 6 not in hits_dumu

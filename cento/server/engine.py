@@ -60,8 +60,10 @@ from cento.constants import (
     DEFECT_SAME_POS_REPEAT,
     DEFECT_TOPO_MISMATCH,
     FEEDBACK_DB_PATH,
+    FUNCTION_UPOS_IDS,
     MODELS_DIR,
     RERANK_TOP_K,
+    SAME_POS_EXEMPT_PARTICLES,
     SEMANTIC_CLASSES,
     SEMANTIC_CLASSES_SIMP,
     SEMANTIC_SHORT_LABELS_SIMP,
@@ -76,6 +78,8 @@ from cento.constants import (
     TONE_ZE,
     WEIGHTS_JSON_PATH,
 )
+from cento.scoring.defects import content_rep_groups, detect_line_self_pair, evaluate_intra_topology
+from cento.scoring.scorer import is_origin_couplet_parallel
 from cento.server.schemas import (
     RELATION_LABEL_SIMP_MAP,
     RELATION_LABEL_TRAD_MAP,
@@ -487,6 +491,112 @@ def _tone_from_any(tone_val: Any, tone_bit_val: Any = None) -> tuple[str, str]:
     return TONE_AMBIG, TONE_SYMBOLS[TONE_AMBIG]
 
 
+def _infer_word_structure_trad(sub_text: str, sub_upos: list[int]) -> str:
+    """Infer classical word/phrase structure label (`偏正/主謂/動賓/並列/動補/數名/介賓/領字/虛詞/單字`)."""
+    n = len(sub_upos)
+    if n <= 1:
+        u0 = sub_upos[0] if sub_upos else 0
+        if u0 in (4, 7, 8, 9):
+            return "領字" if u0 in (4, 7, 8) else "虛詞"
+        if u0 == 10:
+            return "虛詞"
+        return "單字"
+    u0, u1 = sub_upos[0], sub_upos[1]
+    if n == 2:
+        if u0 == 5:
+            return "數名"
+        if u0 == 8 and u1 in (0, 1, 6):
+            return "介賓"
+        if u1 in (0, 1):
+            if u0 in (0, 1, 3, 6):
+                return "偏正"
+            if u0 == 2:
+                return "動賓"
+        if u0 in (0, 1) and u1 in (2, 3):
+            return "主謂"
+        if u0 == 2 and u1 == 3:
+            return "動補"
+        if u0 == u1:
+            return "並列"
+        if u0 in (4, 7) and u1 in (2, 3):
+            return "偏正"
+    if n == 3:
+        if u0 in (4, 7, 8):
+            return "領字"
+        if u0 == 5 and sub_upos[-1] in (0, 1):
+            return "數名"
+        if sub_upos[-1] in (0, 1) and u0 in (0, 1, 3):
+            return "偏正"
+        if u0 == 2 and sub_upos[-1] in (0, 1):
+            return "動賓"
+    return "偏正" if sub_upos[-1] in (0, 1) else "並列"
+
+
+def _derive_fallback_profile_layers(
+    norm_text: str,
+    text_simp: str,
+    upos_ids: list[int],
+    sem_masks: list[int],
+    rhythm_str: str,
+    word_spans: Any,
+) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
+    """Build deterministic `words`, `segments`, `self_pair` when `LineProfile` omits any of them."""
+    L = len(norm_text)
+    spans: list[tuple[int, int]] = []
+    if word_spans:
+        for sp in word_spans:
+            if isinstance(sp, (tuple, list)) and len(sp) == 2:
+                s_i, e_i = int(sp[0]), int(sp[1])
+                if 0 <= s_i < e_i <= L:
+                    spans.append((s_i, e_i))
+    if not spans or sum(e - s for s, e in spans) != L:
+        parts = [int(x) for x in rhythm_str.split("-") if x.isdigit()]
+        if sum(parts) == L:
+            cur = 0
+            spans = []
+            for st in parts:
+                spans.append((cur, cur + st))
+                cur += st
+        else:
+            spans = [(0, 2), (2, 4), (4, 5)] if L == 5 else [(0, 2), (2, 4), (4, 6), (6, 7)]
+
+    words_out: list[dict[str, Any]] = []
+    for s_i, e_i in spans:
+        sub_t = norm_text[s_i:e_i]
+        sub_s = text_simp[s_i:e_i] if len(text_simp) == L else t2s(sub_t)
+        sub_u = [upos_ids[k] if k < len(upos_ids) else 0 for k in range(s_i, e_i)]
+        head_u = sub_u[-1] if sub_u[-1] in (0, 1) and sub_u[0] != 2 else sub_u[0]
+        u_code, u_lbl_t, u_lbl_s = _upos_info(head_u)
+        struct_t = _infer_word_structure_trad(sub_t, sub_u)
+        words_out.append(
+            {
+                "span": [s_i, e_i],
+                "text_trad": sub_t,
+                "text_simp": sub_s,
+                "upos": u_code,
+                "upos_label_trad": u_lbl_t,
+                "upos_label_simp": u_lbl_s,
+                "structure_trad": struct_t,
+                "structure_simp": t2s(struct_t),
+            }
+        )
+
+    macro_seg = "2-3" if L == 5 else "2-2-3"
+    segments_out: list[str] = [macro_seg]
+    if rhythm_str and rhythm_str not in segments_out:
+        segments_out.append(rhythm_str)
+
+    sp_calc = detect_line_self_pair(norm_text, upos_ids, sem_masks)
+    self_pair_out: dict[str, Any] = {
+        "active": bool(sp_calc["active"]),
+        "kind": sp_calc["kind"],
+        "label_trad": str(sp_calc["label_trad"]),
+        "label_simp": str(sp_calc["label_simp"]),
+        "positions": [int(p) for p in sp_calc["positions"]],
+    }
+    return words_out, segments_out, self_pair_out
+
+
 def serialize_line_profile(
     prof: Any,
     *,
@@ -494,7 +604,17 @@ def serialize_line_profile(
     flip_role: bool,
     latency_ms: float,
 ) -> ProfileEventDict:
-    """Normalize `LineProfile` into the canonical `ProfileEventDict` contract."""
+    """Normalize `LineProfile` into the canonical `ProfileEventDict` contract (preserving `words/segments/self_pair`)."""
+    sse_native: dict[str, Any] = {}
+    to_sse_fn = getattr(prof, "to_sse_dict", None)
+    if callable(to_sse_fn):
+        try:
+            raw_sse = to_sse_fn()
+            if isinstance(raw_sse, dict):
+                sse_native = raw_sse
+        except Exception:
+            sse_native = {}
+
     norm_text = str(getattr(prof, "norm_text", "") or getattr(prof, "text_trad", "") or query_raw)
     text_simp = str(getattr(prof, "text_simp", "") or t2s(norm_text))
     length = int(getattr(prof, "length", len(norm_text)))
@@ -522,6 +642,8 @@ def serialize_line_profile(
     sem_seq = getattr(prof, "sem_masks", ())
 
     chars_out: list[ProfileCharDict] = []
+    upos_id_list: list[int] = []
+    sem_mask_list: list[int] = []
     for i, ch_trad in enumerate(norm_text):
         c_obj = raw_chars[i] if raw_chars and i < len(raw_chars) else None
         ch_t = str(getattr(c_obj, "char_trad", ch_trad)) if c_obj is not None else ch_trad
@@ -537,12 +659,15 @@ def serialize_line_profile(
             else (upos_seq[i] if i < len(upos_seq) else 0)
         )
         upos_code, upos_trad, upos_simp = _upos_info(raw_upos)
+        u_id_i = COARSE_UPOS.index(upos_code) if upos_code in COARSE_UPOS else 11
+        upos_id_list.append(u_id_i)
 
+        mask_val = int(sem_seq[i]) if i < len(sem_seq) else 0
+        sem_mask_list.append(mask_val)
         if c_obj is not None and getattr(c_obj, "sem_classes", None) is not None:
             sem_trad = [str(s) for s in getattr(c_obj, "sem_classes")]
             sem_simp = [t2s(s) for s in sem_trad]
         else:
-            mask_val = int(sem_seq[i]) if i < len(sem_seq) else 0
             sem_trad, sem_simp = _decode_sem_classes(mask_val)
 
         chars_out.append(
@@ -559,6 +684,40 @@ def serialize_line_profile(
                 "sem_classes_simp": sem_simp,
             }
         )
+
+    raw_words = sse_native.get("words") if "words" in sse_native else getattr(prof, "words", None)
+    raw_segments = sse_native.get("segments") if "segments" in sse_native else getattr(prof, "segments", None)
+    raw_self_pair = sse_native.get("self_pair") if "self_pair" in sse_native else getattr(prof, "self_pair", None)
+
+    fb_words: list[dict[str, Any]] | None = None
+    fb_segments: list[str] | None = None
+    fb_self_pair: dict[str, Any] | None = None
+    if raw_words is None or raw_segments is None or raw_self_pair is None:
+        fb_words, fb_segments, fb_self_pair = _derive_fallback_profile_layers(
+            norm_text,
+            text_simp,
+            upos_id_list,
+            sem_mask_list,
+            rhythm_str,
+            getattr(prof, "word_spans", None),
+        )
+
+    words_val = (
+        [dict(w.to_dict() if hasattr(w, "to_dict") else w) for w in raw_words]
+        if raw_words is not None
+        else (fb_words or [])
+    )
+    segments_val = [str(s) for s in raw_segments] if raw_segments is not None else (fb_segments or [rhythm_str])
+    if raw_self_pair is not None:
+        sp_dict = dict(raw_self_pair.to_dict() if hasattr(raw_self_pair, "to_dict") else raw_self_pair)
+    else:
+        sp_dict = fb_self_pair or {
+            "active": False,
+            "kind": "none",
+            "label_trad": "",
+            "label_simp": "",
+            "positions": [],
+        }
 
     return {
         "query_raw": query_raw,
@@ -577,6 +736,195 @@ def serialize_line_profile(
         "intra_topo_id": intra_topo_id,
         "latency_ms": round(latency_ms, 2),
         "chars": chars_out,
+        "words": words_val,  # type: ignore[typeddict-item]
+        "segments": segments_val,
+        "self_pair": sp_dict,  # type: ignore[typeddict-item]
+    }
+
+
+def _compute_fallback_repeat_conflicts(up_trad: str, down_trad: str) -> set[int]:
+    """Compute 0-based repeat-conflict cell positions across same-pos, cross-pos, and unmatched intra-line repeats."""
+    L = min(len(up_trad), len(down_trad))
+    if L == 0:
+        return set()
+    conflicts: set[int] = set()
+    topo_valid, _ = evaluate_intra_topology(up_trad[:L], down_trad[:L])
+    if not topo_valid:
+        u_rep = content_rep_groups(up_trad[:L])
+        d_rep = content_rep_groups(down_trad[:L])
+        if u_rep or d_rep:
+            u_e = {(a, b) for g in u_rep for ia, a in enumerate(g) for b in g[ia + 1 :]}
+            d_e = {(a, b) for g in d_rep for ia, a in enumerate(g) for b in g[ia + 1 :]}
+            if u_e != d_e:
+                for g in u_rep:
+                    conflicts.update(g)
+                for g in d_rep:
+                    conflicts.update(g)
+    same_set: set[int] = set()
+    for i in range(L):
+        if up_trad[i] == down_trad[i]:
+            same_set.add(i)
+            if up_trad[i] not in SAME_POS_EXEMPT_PARTICLES:
+                conflicts.add(i)
+    for i in range(L):
+        ch = up_trad[i]
+        if i not in same_set and ch not in SAME_POS_EXEMPT_PARTICLES:
+            for j in range(L):
+                if j not in same_set and down_trad[j] == ch:
+                    conflicts.add(i)
+                    conflicts.add(j)
+    return conflicts
+
+
+def _infer_upos_match_tier(
+    u_code: str,
+    d_code: str,
+    upos_match_flag: bool,
+) -> tuple[Literal["exact", "broad", "mismatch"], str, str]:
+    if not upos_match_flag:
+        return "mismatch", "—", "—"
+    if u_code == d_code and u_code != "OTHER":
+        return "exact", "詞性相稱", "词性相称"
+    pair = (u_code, d_code)
+    if pair in (("VERB", "ADJ"), ("ADJ", "VERB")):
+        return "broad", "謂詞通對", "谓词通对"
+    if pair in (("NOUN", "PROPN"), ("PROPN", "NOUN")):
+        return "broad", "名物通對", "名物通对"
+    if pair in (("AUX", "ADV"), ("ADV", "AUX")) or (
+        u_code in ("PRON", "AUX", "ADP", "CONJ", "PART", "ADV")
+        and d_code in ("PRON", "AUX", "ADP", "CONJ", "PART", "ADV")
+    ):
+        return "broad", "虛詞通對", "虚词通对"
+    return "exact", "詞性相稱", "词性相称"
+
+
+def _build_fallback_defect_details(
+    defects: list[str],
+    up_trad: str,
+    down_trad: str,
+) -> list[dict[str, Any]]:
+    """Construct structured `defect_details` when running against lightweight test stub scorers."""
+    if not defects:
+        return []
+    L = min(len(up_trad), len(down_trad))
+    out: list[dict[str, Any]] = []
+    for code in defects:
+        if code == DEFECT_SAME_POS_REPEAT:
+            pos_list = [i for i in range(L) if up_trad[i] == down_trad[i] and up_trad[i] not in SAME_POS_EXEMPT_PARTICLES]
+            chars_t = "、".join(dict.fromkeys(up_trad[i] for i in pos_list))
+            parts = [f"{up_trad[i]}（上{i + 1}/下{i + 1}）" for i in pos_list]
+            badge_t = f"同位重字：{'、'.join(parts)}" if parts else "聯間同位重字"
+            out.append(
+                {
+                    "code": code,
+                    "badge_trad": badge_t,
+                    "badge_simp": t2s(badge_t),
+                    "chars_trad": chars_t,
+                    "chars_simp": t2s(chars_t),
+                    "up_positions": pos_list,
+                    "down_positions": pos_list,
+                }
+            )
+        elif code == DEFECT_CROSS_POS_REPEAT:
+            same_idx = {i for i in range(L) if up_trad[i] == down_trad[i]}
+            u_pos_all: list[int] = []
+            d_pos_all: list[int] = []
+            chars_list: list[str] = []
+            parts = []
+            for i in range(L):
+                ch = up_trad[i]
+                if i not in same_idx and ch not in SAME_POS_EXEMPT_PARTICLES and ch not in chars_list:
+                    d_hits = [j for j in range(L) if j not in same_idx and down_trad[j] == ch]
+                    if d_hits:
+                        u_hits = [k for k in range(L) if k not in same_idx and up_trad[k] == ch]
+                        chars_list.append(ch)
+                        u_pos_all.extend(u_hits)
+                        d_pos_all.extend(d_hits)
+                        u_str = "、".join(str(x + 1) for x in u_hits)
+                        d_str = "、".join(str(x + 1) for x in d_hits)
+                        parts.append(f"{ch}（上{u_str}/下{d_str}）")
+            chars_t = "、".join(chars_list)
+            badge_t = f"異位重字：{'、'.join(parts)}" if parts else "聯間異位重字"
+            out.append(
+                {
+                    "code": code,
+                    "badge_trad": badge_t,
+                    "badge_simp": t2s(badge_t),
+                    "chars_trad": chars_t,
+                    "chars_simp": t2s(chars_t),
+                    "up_positions": sorted(set(u_pos_all)),
+                    "down_positions": sorted(set(d_pos_all)),
+                }
+            )
+        elif code == DEFECT_TOPO_MISMATCH:
+            u_rep = content_rep_groups(up_trad[:L])
+            d_rep = content_rep_groups(down_trad[:L])
+            u_pos = sorted({i for g in u_rep for i in g})
+            d_pos = sorted({i for g in d_rep for i in g})
+            parts = [f"{up_trad[g[0]]}（上{'、'.join(str(x + 1) for x in g)}）" for g in u_rep] + [
+                f"{down_trad[g[0]]}（下{'、'.join(str(x + 1) for x in g)}）" for g in d_rep
+            ]
+            chars_t = "、".join(dict.fromkeys([up_trad[g[0]] for g in u_rep] + [down_trad[g[0]] for g in d_rep]))
+            badge_t = f"未應重字：{'、'.join(parts)}" if parts else "未應重字"
+            out.append(
+                {
+                    "code": code,
+                    "badge_trad": badge_t,
+                    "badge_simp": t2s(badge_t),
+                    "chars_trad": chars_t,
+                    "chars_simp": t2s(chars_t),
+                    "up_positions": u_pos,
+                    "down_positions": d_pos,
+                }
+            )
+        else:
+            lbl_t = to_trad_tags([code])[0]
+            out.append(
+                {
+                    "code": code,
+                    "badge_trad": lbl_t,
+                    "badge_simp": t2s(lbl_t),
+                    "chars_trad": "",
+                    "chars_simp": "",
+                    "up_positions": [],
+                    "down_positions": [],
+                }
+            )
+    return out
+
+
+def _build_fallback_tri_layer(
+    styles: list[str],
+    defects: list[str],
+    tier: str,
+    char_grid: list[CharGridCellDict],
+) -> dict[str, Any]:
+    """Build valid F/S/ρ `tri_layer` contract when running against lightweight test stub scorers."""
+    L = len(char_grid)
+    meter_t = "五言" if L == 5 else "七言"
+    tone_t = "平仄節奏嚴整相對" if tier in ("T0", "T1") else "尾字平仄相諧"
+    form_t = f"{meter_t}句式相應，{tone_t}。"
+    if DEFECT_FULL_HEZHANG in defects:
+        rel_t = "上下聯命題同指、核心實詞複沓，犯全句合掌之忌。"
+    elif "反对" in styles:
+        rel_t = "上下聯一正一反、相得益彰，以相反命題映襯見意。"
+    elif "流水对" in styles:
+        rel_t = "上下聯意脈順承遞進，一氣呵成。"
+    elif "工对" in styles:
+        rel_t = "上下聯平列對舉，名物門類切實相稱。"
+    elif "宽对" in styles:
+        rel_t = "上下聯平列相偶，意象大類相應。"
+    else:
+        rel_t = "上下聯以散行語氣相接。"
+    read_t = "全聯各字皆依本句語境本義直讀成對。"
+    return {
+        "form_trad": form_t,
+        "form_simp": t2s(form_t),
+        "relation_trad": rel_t,
+        "relation_simp": t2s(rel_t),
+        "reading_trad": read_t,
+        "reading_simp": t2s(read_t),
+        "borrow_notes": [],
     }
 
 
@@ -592,6 +940,7 @@ def _build_fallback_char_grid(up_obj: Any, down_obj: Any) -> list[CharGridCellDi
     down_upos = getattr(down_obj, "coarse_upos", ())
     up_sems = getattr(up_obj, "sem_masks", ())
     down_sems = getattr(down_obj, "sem_masks", ())
+    rep_conflicts = _compute_fallback_repeat_conflicts(up_trad, down_trad)
 
     grid: list[CharGridCellDict] = []
     for i in range(length):
@@ -602,7 +951,6 @@ def _build_fallback_char_grid(up_obj: Any, down_obj: Any) -> list[CharGridCellDi
         ut_code, ut_sym = _tone_from_any(None, ut_bit)
         dt_code, dt_sym = _tone_from_any(None, dt_bit)
 
-        # Opposing tones match if (up can P & down can Z) or (up can Z & down can P)
         can_oppose = bool(((ut_bit & TONE_BIT_P) and (dt_bit & TONE_BIT_Z)) or ((ut_bit & TONE_BIT_Z) and (dt_bit & TONE_BIT_P)))
         if can_oppose:
             tone_rel: Any = "flexible" if (ut_bit == 3 or dt_bit == 3) else "match"
@@ -622,7 +970,10 @@ def _build_fallback_char_grid(up_obj: Any, down_obj: Any) -> list[CharGridCellDi
         dn_disp_s = f"{d_lbl_s}·{d_sem_s}" if d_sem_s else d_lbl_s
 
         sem_match = bool((u_mask & d_mask) != 0)
-        upos_match = u_code == d_code
+        upos_match = u_code == d_code or (u_code, d_code) in (
+            ("VERB", "ADJ"), ("ADJ", "VERB"), ("NOUN", "PROPN"), ("PROPN", "NOUN"), ("AUX", "ADV"), ("ADV", "AUX")
+        )
+        u_level, u_match_t, u_match_s = _infer_upos_match_tier(u_code, d_code, upos_match)
         rel_tag = "#" if sem_match else ""
 
         grid.append(
@@ -639,6 +990,10 @@ def _build_fallback_char_grid(up_obj: Any, down_obj: Any) -> list[CharGridCellDi
                 "down_label_trad": dn_disp_t,
                 "down_label_simp": dn_disp_s,
                 "upos_match": upos_match,
+                "upos_match_level": u_level,
+                "upos_match_label_trad": u_match_t,  # type: ignore[typeddict-item]
+                "upos_match_label_simp": u_match_s,  # type: ignore[typeddict-item]
+                "repeat_conflict": i in rep_conflicts,
                 "sem_match": sem_match,
                 "up_tone": ut_code,
                 "down_tone": dt_code,
@@ -665,6 +1020,7 @@ def _normalize_char_grid(
 
     up_trad = str(getattr(up_obj, "norm_text", "") or getattr(up_obj, "text_trad", ""))
     down_trad = str(getattr(down_obj, "norm_text", "") or getattr(down_obj, "text_trad", ""))
+    fallback_conflicts: set[int] | None = None
 
     out: list[CharGridCellDict] = []
     for idx, cell in enumerate(raw_grid):
@@ -702,6 +1058,24 @@ def _normalize_char_grid(
             tone_match = bool(cell.get("tone_match", ut_sym != dt_sym or "◎" in (ut_sym, dt_sym)))
             tone_rel = "match" if tone_match else "mismatch"
 
+        upos_match_val = bool(cell.get("upos_match", up_upos == dn_upos))
+        raw_u_level = cell.get("upos_match_level")
+        raw_u_lbl_t = cell.get("upos_match_label_trad")
+        raw_u_lbl_s = cell.get("upos_match_label_simp")
+        if raw_u_level in ("exact", "broad", "mismatch") and raw_u_lbl_t and raw_u_lbl_s:
+            u_level = raw_u_level
+            u_match_t = str(raw_u_lbl_t)
+            u_match_s = str(raw_u_lbl_s)
+        else:
+            u_level, u_match_t, u_match_s = _infer_upos_match_tier(up_upos, dn_upos, upos_match_val)
+
+        if "repeat_conflict" in cell:
+            rep_conf = bool(cell["repeat_conflict"])
+        else:
+            if fallback_conflicts is None:
+                fallback_conflicts = _compute_fallback_repeat_conflicts(up_trad, down_trad)
+            rep_conf = idx in fallback_conflicts
+
         rel_tag = str(cell.get("relation_tag") or "")
         out.append(
             {
@@ -716,7 +1090,11 @@ def _normalize_char_grid(
                 "up_label_simp": up_lbl_s,
                 "down_label_trad": dn_lbl_t,
                 "down_label_simp": dn_lbl_s,
-                "upos_match": bool(cell.get("upos_match", up_upos == dn_upos)),
+                "upos_match": upos_match_val,
+                "upos_match_level": u_level,  # type: ignore[typeddict-item]
+                "upos_match_label_trad": u_match_t,  # type: ignore[typeddict-item]
+                "upos_match_label_simp": u_match_s,  # type: ignore[typeddict-item]
+                "repeat_conflict": rep_conf,
                 "sem_match": bool(cell.get("sem_match", rel_tag in ("#", "="))),
                 "up_tone": ut_code,
                 "down_tone": dt_code,
@@ -1125,8 +1503,33 @@ class CentoEngine:
             ):
                 return prof_obj
 
-            w_spans = prof_obj.word_spans
-            rhy_str = prof_obj.rhythm_str
+            # Re-profile `canonical_norm` natively when glyph changed (`煙波` -> `烟波`) so `words`, `segments`,
+            # and `self_pair` come directly from `@corpus-profile`'s native profiler!
+            base_prof = prof_obj
+            if canonical_norm != prof_obj.norm_text and hasattr(self._profiler, "profile_line"):
+                try:
+                    if self._profiler_accepts_flip:
+                        re_p = self._profiler.profile_line(
+                            canonical_norm,
+                            flip_role=bool(getattr(prof_obj, "role_flipped", False)),
+                        )
+                    else:
+                        re_p = self._profiler.profile_line(canonical_norm)
+                    if isinstance(re_p, LineProfile):
+                        base_prof = dc_replace(
+                            re_p,
+                            query_raw=prof_obj.query_raw,
+                            ambiguous_simp_notes=prof_obj.ambiguous_simp_notes,
+                            inferred_role=prof_obj.inferred_role,
+                            target_bucket=prof_obj.target_bucket,
+                            can_flip_role=prof_obj.can_flip_role,
+                            role_flipped=prof_obj.role_flipped,
+                        )
+                except Exception:
+                    base_prof = prof_obj
+
+            w_spans = base_prof.word_spans
+            rhy_str = base_prof.rhythm_str
             if 0 <= rhy_id < len(CANONICAL_RHYTHMS):
                 cand_rhy = CANONICAL_RHYTHMS[rhy_id]
                 parts = [int(p) for p in cand_rhy.split("-")]
@@ -1140,17 +1543,18 @@ class CentoEngine:
                     w_spans = tuple(sp_list)
             else:
                 synth_fine = [COARSE_UPOS[min(11, max(0, u))] for u in c_upos]
-                w_spans, rhy_str, _ = derive_poetic_spans_and_rhythm(canonical_norm, synth_fine, c_upos)
+                derived = derive_poetic_spans_and_rhythm(canonical_norm, synth_fine, c_upos)
+                w_spans, rhy_str = derived[0], derived[1]
 
             topo_pat = (
                 compute_intra_topo(canonical_norm)[0]
-                if canonical_norm != prof_obj.norm_text
-                else prof_obj.intra_topo_pattern
+                if canonical_norm != base_prof.norm_text
+                else base_prof.intra_topo_pattern
             )
-            new_simp = t2s(canonical_norm) if canonical_norm != prof_obj.norm_text else prof_obj.text_simp
+            new_simp = t2s(canonical_norm) if canonical_norm != base_prof.norm_text else base_prof.text_simp
 
             new_chars = []
-            for i, ch_p in enumerate(prof_obj.chars):
+            for i, ch_p in enumerate(base_prof.chars):
                 ch_trad = canonical_norm[i]
                 ch_simp = t2s(ch_trad) if ch_trad != ch_p.char_trad else ch_p.char_simp
                 tb_i = t_bits[i]
@@ -1177,22 +1581,47 @@ class CentoEngine:
                     )
                 )
 
-            return dc_replace(
-                prof_obj,
-                norm_text=canonical_norm,
-                text_simp=new_simp,
-                tone_bits=t_bits,
-                coarse_upos=c_upos,
-                sem_masks=s_masks,
-                func_mask=f_mask,
-                has_neg_polarity=has_neg,
-                rhythm_id=rhy_id,
-                rhythm_str=rhy_str,
-                word_spans=w_spans,
-                intra_topo_id=topo_id,
-                intra_topo_pattern=topo_pat,
-                chars=tuple(new_chars),
+            replace_kwargs: dict[str, Any] = {
+                "norm_text": canonical_norm,
+                "text_simp": new_simp,
+                "tone_bits": t_bits,
+                "coarse_upos": c_upos,
+                "sem_masks": s_masks,
+                "func_mask": f_mask,
+                "has_neg_polarity": has_neg,
+                "rhythm_id": rhy_id,
+                "rhythm_str": rhy_str,
+                "word_spans": w_spans,
+                "intra_topo_id": topo_id,
+                "intra_topo_pattern": topo_pat,
+                "chars": tuple(new_chars),
+            }
+
+            # Recompute `words`, `segments`, `self_pair` cleanly using `@corpus-profile` native builders
+            lp_fields = getattr(LineProfile, "__dataclass_fields__", {})
+            need_layer_recalc = (
+                canonical_norm != base_prof.norm_text
+                or c_upos != base_prof.coarse_upos
+                or s_masks != base_prof.sem_masks
+                or f_mask != base_prof.func_mask
+                or w_spans != base_prof.word_spans
+                or rhy_str != base_prof.rhythm_str
             )
+            if need_layer_recalc and any(k in lp_fields for k in ("words", "segments", "self_pair", "self_pair_kind")):
+                from cento.profile.profiler import build_word_profiles, detect_self_pair
+                from cento.profile.upos import derive_poetic_segments
+
+                if "segments" in lp_fields:
+                    replace_kwargs["segments"] = derive_poetic_segments(L, w_spans, rhy_str)
+                if "words" in lp_fields:
+                    replace_kwargs["words"] = build_word_profiles(canonical_norm, w_spans, c_upos, s_masks, f_mask)
+                sp_code, sp_dict = detect_self_pair(canonical_norm, w_spans, c_upos, s_masks, f_mask)
+                if "self_pair_kind" in lp_fields:
+                    replace_kwargs["self_pair_kind"] = int(sp_code)
+                if "self_pair" in lp_fields:
+                    replace_kwargs["self_pair"] = sp_dict
+
+            return dc_replace(base_prof, **replace_kwargs)
         return prof_obj
 
     def _profile_sync(self, clean_query: str, flip_role: bool = False) -> tuple[Any, ProfileEventDict]:
@@ -1477,6 +1906,19 @@ class CentoEngine:
         has_variant = bool(raw_scored.get("has_variant", ec.has_variant if ec else False))
 
         char_grid = _normalize_char_grid(raw_scored.get("char_grid"), up_obj, down_obj)
+        origin_is_parallel = bool(
+            raw_scored.get("origin_is_parallel", is_origin_couplet_parallel(styles, defects))
+        )
+        defect_details = (
+            list(raw_scored["defect_details"])
+            if isinstance(raw_scored.get("defect_details"), list)
+            else _build_fallback_defect_details(defects, up_trad, down_trad)
+        )
+        tri_layer = (
+            dict(raw_scored["tri_layer"])
+            if isinstance(raw_scored.get("tri_layer"), dict)
+            else _build_fallback_tri_layer(styles, defects, tier, char_grid)
+        )
 
         return {
             "line_id": line_id,
@@ -1506,7 +1948,10 @@ class CentoEngine:
             "styles_trad": to_trad_tags(styles),
             "defects": defects,
             "defects_trad": to_trad_tags(defects),
+            "defect_details": defect_details,  # type: ignore[typeddict-item]
+            "tri_layer": tri_layer,  # type: ignore[typeddict-item]
             "is_same_poem": is_same_poem,
+            "origin_is_parallel": origin_is_parallel,
             "has_variant": has_variant,
             "char_grid": char_grid,
         }
@@ -1573,6 +2018,10 @@ class CentoEngine:
 
             is_orig = lid in orig_set
             cand_dict["is_origin_couplet"] = is_orig
+            if "origin_is_parallel" not in cand_dict:
+                cand_dict["origin_is_parallel"] = is_origin_couplet_parallel(
+                    cand_dict.get("styles", ()), cand_dict.get("defects", ())
+                )
             cand_dict["feedback_verdict"] = "up" if lid in pos_set else None
             if is_orig:
                 origin_scored.append(cand_dict)
@@ -1980,6 +2429,19 @@ class CentoEngine:
         styles = [str(s) for s in (raw_exp.get("styles") or [])]
         defects = [str(d) for d in (raw_exp.get("defects") or [])]
         char_grid = _normalize_char_grid(raw_exp.get("char_grid"), up_prof, down_prof)
+        origin_is_parallel = bool(
+            raw_exp.get("origin_is_parallel", is_origin_couplet_parallel(styles, defects))
+        )
+        defect_details = (
+            list(raw_exp["defect_details"])
+            if isinstance(raw_exp.get("defect_details"), list)
+            else _build_fallback_defect_details(defects, up_trad, dn_trad)
+        )
+        tri_layer = (
+            dict(raw_exp["tri_layer"])
+            if isinstance(raw_exp.get("tri_layer"), dict)
+            else _build_fallback_tri_layer(styles, defects, tier, char_grid)
+        )
 
         raw_breakdown = raw_exp.get("score_breakdown")
         score_breakdown = (
@@ -2027,7 +2489,10 @@ class CentoEngine:
             "styles_trad": to_trad_tags(styles),
             "defects": defects,
             "defects_trad": to_trad_tags(defects),
+            "defect_details": defect_details,  # type: ignore[typeddict-item]
+            "tri_layer": tri_layer,  # type: ignore[typeddict-item]
             "is_same_poem": False,
+            "origin_is_parallel": origin_is_parallel,
             "has_variant": False,
             "char_grid": char_grid,
             "degraded": degraded,

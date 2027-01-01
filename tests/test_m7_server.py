@@ -1544,6 +1544,50 @@ async def test_real_fullstack_engine_anchors_when_available() -> None:
         geli_prof, geli_ev = eng._profile_sync("个里灵山处处通", False)
         assert geli_prof.norm_text == "個裏靈山處處通"
         assert geli_ev["norm_text"] == "個裏靈山處處通"
+
+        # Regression G (v0.4.0 JSON contract closure: `words/segments/self_pair`, `origin_is_parallel`,
+        # `defect_details`, `tri_layer`, `upos_match_level/label`, and cold-cache search-vs-explain parity):
+        r_hhl = await client.post("/api/search", json={"query": "黃鶴一去不復返"})
+        ev_hhl = _parse_sse_body(await r_hhl.get_data())
+        prof_hhl = ev_hhl[0][1]
+        assert "words" in prof_hhl and "segments" in prof_hhl and "self_pair" in prof_hhl
+        rr_hhl = ev_hhl[2][1]
+        orig_hhl = next(o for o in rr_hhl["origin_couplets"] if o["text_trad"] == "白雲千載空悠悠")
+        assert orig_hhl["origin_is_parallel"] is False
+        assert any(d["code"] == "未应重字" for d in orig_hhl["defect_details"])
+        assert "tri_layer" in orig_hhl and orig_hhl["tri_layer"]["form_trad"]
+
+        r_parallel_orig = await client.post("/api/search", json={"query": "高人以飲為忙事"})
+        rr_par = _parse_sse_body(await r_parallel_orig.get_data())[2][1]
+        orig_par = next(o for o in rr_par["origin_couplets"] if o["text_trad"] == "浮世除詩盡強名")
+        assert orig_par["origin_is_parallel"] is True
+
+        eng.search_cache.clear()
+        eng.profile_cache.clear()
+        r_bieyi = await client.post("/api/search", json={"query": "別易會難無可奈"})
+        ev_bieyi = _parse_sse_body(await r_bieyi.get_data())
+        assert ev_bieyi[0][1]["self_pair"]["active"] is True
+        c_lvjian = next(c for c in ev_bieyi[2][1]["candidates"] if c["text_trad"] == "履堅抱節有誰如")
+        assert "反对" not in c_lvjian["styles"]
+        assert c_lvjian["bonus_anti"] == 0.0
+        assert "当句对" in c_lvjian["styles"]
+
+        eng.search_cache.clear()
+        eng.profile_cache.clear()
+        ex_bieyi = await (
+            await client.get(
+                "/api/explain",
+                query_string={"up": "別易會難無可奈", "down": "履堅抱節有誰如"},
+            )
+        ).get_json()
+        assert ex_bieyi["up_profile"]["words"] == ev_bieyi[0][1]["words"]
+        assert ex_bieyi["up_profile"]["segments"] == ev_bieyi[0][1]["segments"]
+        assert ex_bieyi["up_profile"]["self_pair"] == ev_bieyi[0][1]["self_pair"]
+        assert abs(float(c_lvjian["total_score"]) - float(ex_bieyi["total_score"])) < 1e-4
+        assert c_lvjian["styles"] == ex_bieyi["styles"]
+        assert [g["upos_match_label_trad"] for g in c_lvjian["char_grid"]] == [
+            g["upos_match_label_trad"] for g in ex_bieyi["char_grid"]
+        ]
     finally:
         eng.close()
         close_connections(CORPUS_DB_PATH)

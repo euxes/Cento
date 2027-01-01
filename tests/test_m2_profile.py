@@ -210,6 +210,7 @@ def test_offline_corpus_profiles_schema_when_built() -> None:
         "neg_flag": (1, np.uint8),
         "rhythm_id": (1, np.uint8),
         "intra_topo_id": (1, np.uint8),
+        "self_pair": (1, np.uint8),
         "sem_masks": (2, np.uint16),
         "lengths": (1, np.uint8),
         "poem_ids": (1, np.int32),
@@ -282,3 +283,104 @@ def test_issue5_predicative_adjectives_tail3_rhythm_and_avx2_safe_onnx(profiler:
     p_fq = profiler.profile_line("風情漸老見春羞")
     assert p_fq.chars[6].upos == "ADJ" and (p_fq.chars[6].sem_mask & SEM_BIT_EMOTION_SENSE) != 0
     assert p_fq.chars[6].sem_mask & SEM_BIT_ACTION_STATE
+
+
+def test_issue7_rec1_cadence_segments_lexical_words_classifiers_and_self_pair(
+    profiler: LineProfiler,
+) -> None:
+    """Issue #7 Rec 1 + classifier fix: 8 cadence regressions, `層=NOUN`, `words`, and `self_pair`."""
+    from cento.profile import (
+        SELF_PAIR_ANTONYM,
+        SELF_PAIR_NONE,
+        SELF_PAIR_PARALLEL,
+        SELF_PAIR_SLOT_CROSS_TAIL,
+        SELF_PAIR_SLOT_HEAD4,
+    )
+    from cento.profile.upos import decode_upos_sequence
+
+    valid_structures = {
+        "偏正", "主謂", "動賓", "並列", "動補", "數名", "介賓", "領字", "虛詞", "單字"
+    }
+
+    # 1. All 8 Issue #7 cadence regression lines must resolve to natural 2-2-3 (`2-2-1-2` / `2-2-2-1`) cadences
+    expected_8 = {
+        "使君家世舊湖海": ("2-2-3", "2-2-1-2"),
+        "何人左手作右字": ("2-2-3", "2-2-1-2"),
+        "花明月暗籠輕霧": ("2-2-3", "2-2-1-2"),
+        "流水落花春去也": ("2-2-3", "2-2-2-1"),
+        "別易會難無可奈": ("2-2-3", "2-2-1-2"),
+        "鴉啼影亂天將暮": ("2-2-3", "2-2-1-2"),
+        "砌下落梅如雪亂": ("2-2-3", "2-2-2-1"),
+        "醉鄉路穩宜頻到": ("2-2-3", "2-2-1-2"),
+    }
+    for verse, (exp_macro, exp_fine) in expected_8.items():
+        prof = profiler.profile_line(verse)
+        sse = prof.to_sse_dict()
+        assert prof.rhythm_str == exp_fine, f"{verse}: unexpected rhythm_str={prof.rhythm_str}"
+        assert sse["segments"] == [exp_macro, exp_fine], f"{verse}: unexpected segments={sse['segments']}"
+        words = sse["words"]
+        assert words and words[0]["span"][0] == 0 and words[-1]["span"][1] == 7
+        for i_w, w in enumerate(words):
+            assert w["structure_trad"] in valid_structures
+            if i_w > 0:
+                assert w["span"][0] == words[i_w - 1]["span"][1]
+
+    # Specific compound & modifier checks on `使君家世舊湖海`
+    p_sj = profiler.profile_line("使君家世舊湖海")
+    assert [c.upos for c in p_sj.chars[:2]] == ["NOUN", "NOUN"]
+    assert p_sj.chars[4].upos == "ADJ"
+    assert [w["text_trad"] for w in p_sj.words] == ["使君", "家世", "舊湖海"]
+    assert p_sj.words[0]["upos"] == "NOUN" and p_sj.words[2]["structure_trad"] == "偏正"
+
+    # 2. Classifier fix (`NUM + measure + NOUN -> NOUN`) on `欲窮千里目 / 更上一層樓` (online + simulated offline fp16)
+    p_yq = profiler.profile_line("欲窮千里目")
+    p_gs = profiler.profile_line("更上一層樓")
+    assert p_yq.chars[3].upos == "NOUN" and p_gs.chars[3].upos == "NOUN"
+    assert p_yq.segments == ("2-3", "2-2-1") and p_gs.segments == ("2-3", "2-2-1")
+
+    id2l = profiler.upos_tagger.id2label
+    vpart_id = next(k for k, v in id2l.items() if v == "VERB|VerbForm=Part")
+    deg_id = next(k for k, v in id2l.items() if v == "VERB|Degree=Pos")
+    num_id = next(k for k, v in id2l.items() if v == "NUM")
+    adv_id = next(k for k, v in id2l.items() if v == "ADV|VerbForm=Conv")
+    verb_id = next(k for k, v in id2l.items() if v == "VERB")
+    noun_id = next(k for k, v in id2l.items() if v == "NOUN|Case=Loc")
+    for tricky_id in (vpart_id, deg_id):
+        dec = decode_upos_sequence("更上一層樓", [adv_id, verb_id, num_id, tricky_id, noun_id], id2l)
+        assert dec.coarse_upos[3] == 0, f"Classifier 層 drifted to {dec.coarse_upos[3]}"
+
+    # 3. Intra-line self-parallelism (`self_pair`) positive & negative anchors
+    p_hm = profiler.profile_line("花明月暗籠輕霧")
+    assert p_hm.self_pair["active"] is True and p_hm.self_pair["kind"] == "antonym"
+    assert p_hm.self_pair["positions"] == [0, 1, 2, 3]
+    assert (p_hm.self_pair_kind & 0x03) == SELF_PAIR_ANTONYM
+    assert bool(p_hm.self_pair_kind & SELF_PAIR_SLOT_HEAD4)
+
+    p_by = profiler.profile_line("別易會難無可奈")
+    assert p_by.self_pair["active"] is True and p_by.self_pair["kind"] == "antonym"
+    assert p_by.self_pair["positions"] == [0, 1, 2, 3]
+
+    p_zy = profiler.profile_line("何人左手作右字")
+    assert p_zy.self_pair["active"] is True and p_zy.self_pair["kind"] == "antonym"
+    assert p_zy.self_pair["positions"] == [2, 3, 5, 6]
+    assert bool(p_zy.self_pair_kind & SELF_PAIR_SLOT_CROSS_TAIL)
+
+    p_qs = profiler.profile_line("一溪寒水淺深清")
+    assert p_qs.self_pair["active"] is True and p_qs.self_pair["kind"] == "antonym"
+    assert p_qs.self_pair["positions"] == [4, 5]
+
+    for par_line in ("雲黯天低樹", "鴉啼影亂天將暮", "流水落花春去也", "履堅抱節有誰如"):
+        p_par = profiler.profile_line(par_line)
+        assert p_par.self_pair["active"] is True and p_par.self_pair["kind"] == "parallel", par_line
+        assert (p_par.self_pair_kind & 0x03) == SELF_PAIR_PARALLEL
+        assert bool(p_par.self_pair_kind & SELF_PAIR_SLOT_HEAD4)
+
+    for non_sp_line in ("使君家世舊湖海", "砌下落梅如雪亂", "醉鄉路穩宜頻到"):
+        p_non = profiler.profile_line(non_sp_line)
+        assert p_non.self_pair["active"] is False and p_non.self_pair["kind"] == "none", non_sp_line
+        assert p_non.self_pair_kind == SELF_PAIR_NONE
+
+    # Character repetition `烟淡烟濃` in head-4 MUST NOT set `SELF_PAIR_SLOT_HEAD4` (guarded for `未應重字`)
+    p_yd = profiler.profile_line("烟淡烟濃遠近秋")
+    assert not bool(p_yd.self_pair_kind & SELF_PAIR_SLOT_HEAD4)
+    assert p_yd.intra_topo_id > 0

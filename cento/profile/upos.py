@@ -65,7 +65,7 @@ OTHER_RHYTHM_ID: int = 15
 
 @dataclass(frozen=True, slots=True)
 class UposTagResult:
-    """Decoded dynamic UPOS, word spans, rhythm, and polarity for a single verse line."""
+    """Decoded dynamic UPOS, word spans, rhythm, segments, and polarity for a single verse line."""
 
     fine_tags: tuple[str, ...]
     base_tags: tuple[str, ...]
@@ -75,6 +75,50 @@ class UposTagResult:
     word_spans: tuple[tuple[int, int], ...]
     rhythm_str: str
     rhythm_id: int
+    segments: tuple[str, ...] = ()
+
+
+# Classical fixed disyllabic titles, offices & nominal compounds whose initial character is often
+# homographic with a verb/preposition (e.g. `使君`, `將軍`, `刺史`, `丞相`, `先生`)
+_FIXED_CLASSICAL_NOUN_COMPOUNDS: frozenset[str] = frozenset(
+    {
+        "使君", "太守", "刺史", "將軍", "丞相", "宰相", "司馬", "司徒", "司空",
+        "尚書", "侍郎", "侍中", "御史", "給事", "舍人", "拾遺", "補闕", "校書",
+        "主簿", "縣令", "長史", "參軍", "節度", "都督", "都護", "從事", "博士",
+        "學士", "居士", "處士", "羽士", "道士", "先生", "夫子", "天子", "君王",
+        "公主", "公子", "王孫", "大夫", "丈夫",
+    }
+)
+
+_CLASSICAL_NUMERAL_CHARS: frozenset[str] = frozenset(
+    "一二三四五六七八九十百千萬億半幾數雙兩"
+)
+
+_CLASSICAL_MEASURE_NOUNS: frozenset[str] = frozenset(
+    "里層重片點曲杯枝朵葉尺丈頃畝步載年日夜聲行家處峰溪川陣場番盞首"
+    "個隻張條幅卷篇門座間領匹頭尾口丸粒滴泓灣級疊株棵竿叢尊樽壺觴瓢碗盤封字句闋章架扇面頁寸尋仞升斗斛鈞斤銖分毫釐度次"
+)
+
+_COORDINATE_TAIL2_NOUNS: frozenset[str] = frozenset(
+    {
+        "湖海", "山川", "江山", "山水", "山河", "天地", "乾坤", "風雲", "風月",
+        "風光", "風流", "風塵", "煙霞", "煙波", "雲山", "雲霄", "草木", "花鳥",
+        "花木", "松竹", "桑麻", "池臺", "樓臺", "亭臺", "宮闕", "門庭", "庭院",
+        "軒窗", "衣冠", "衣裳", "琴書", "詩書", "筆墨", "干戈", "舟楫", "歲月",
+        "光陰", "年華", "功名", "富貴", "事業", "家國", "社稷", "兄弟", "弟兄",
+        "父子", "兒女", "骨肉", "賓客", "知己", "情懷", "心事", "消息", "行藏",
+        "生涯", "松柏", "桃李", "梅柳", "鷗鷺", "鴻雁", "猿鶴", "樓閣", "琴瑟",
+    }
+)
+
+# Perceptual, cognitive, emotive & causative verbs that introduce a 2-char S-P clause in tail-3 (`見-春羞`)
+_CLAUSE_TAKING_VERBS: frozenset[str] = frozenset(
+    "見聞看聽知覺恐畏愁喜惜愛怪驚恨怕道說憶想疑望視觀羨任教遣使令識"
+)
+
+_TAIL_LEAD_PRED_CHARS: frozenset[str] = frozenset(
+    "無有不未莫非豈寧盡但獨空徒猶尚還已欲宜應肯可須足漫聊頗最轉更亦暫常將方正初逾乍自直但"
+)
 
 
 def _quantize_upos_7bit_avx2_safe(
@@ -385,6 +429,44 @@ def fine_tag_to_coarse_id(fine_label: str) -> int:
     return UD_TO_COARSE_UPOS.get(upos_head, 11)
 
 
+def derive_poetic_segments(
+    length: int,
+    spans: tuple[tuple[int, int], ...] | list[tuple[int, int]],
+    rhythm_str: str,
+) -> tuple[str, ...]:
+    """Derive natural classical metrical cadence segments (macro cadence + fine syntactic rhythm).
+
+    Examples:
+      - 7-char standard `2-2-1-2` / `2-2-2-1` -> `("2-2-3", "2-2-1-2")` / `("2-2-3", "2-2-2-1")`
+      - 7-char `2-2-3`                        -> `("2-2-3",)`
+      - 5-char standard `2-1-2` / `2-2-1`     -> `("2-3", "2-1-2")` / `("2-3", "2-2-1")`
+      - 5-char lead-word `1-2-2`              -> `("1-2-2",)`
+    """
+    if length <= 0 or not rhythm_str:
+        return ()
+    cuts = {e for _, e in spans[:-1]}
+    macro = rhythm_str
+    if length == 7:
+        if 2 in cuts and 4 in cuts:
+            macro = "2-2-3"
+        elif 1 in cuts and 3 in cuts and 5 in cuts and 2 not in cuts:
+            macro = "1-2-2-2"
+        elif 2 in cuts and 3 in cuts and 5 in cuts and 4 not in cuts:
+            macro = "2-1-2-2"
+        elif 4 in cuts and 1 in cuts and 2 not in cuts and 3 not in cuts:
+            macro = "1-3-3"
+        elif 4 in cuts:
+            macro = "2-2-3"
+    elif length == 5:
+        if 1 in cuts and 3 in cuts and 2 not in cuts:
+            macro = "1-2-2"
+        elif 2 in cuts:
+            macro = "2-3"
+        elif 3 in cuts and 2 not in cuts:
+            macro = "3-2"
+    return (macro,) if macro == rhythm_str else (macro, rhythm_str)
+
+
 def derive_poetic_spans_and_rhythm(
     text: str,
     fine_tags: tuple[str, ...] | list[str],
@@ -392,11 +474,14 @@ def derive_poetic_spans_and_rhythm(
 ) -> tuple[tuple[tuple[int, int], ...], str, int]:
     """Derive syntactic word spans and poetic rhythm pattern from `B-/I-` tags + coarse UPOS.
 
-    1. Hard-binds explicit `B-/I-` morphological compounds (e.g. `月支`, `灞陵`, `巴東`).
-    2. Within unmerged classical metrical slots (`[0:2]`, `[2:5]` for 5-char; `[0:2]`, `[2:4]`, `[4:7]`
-       for 7-char), groups modifier+noun (`NOUN+NOUN`, `NUM+NOUN`, stative+`NOUN`) and parallel
-       predicates (`VERB+VERB`, `ADV+VERB`) while keeping subject+verb (`NOUN/PRON + VERB`)
-       and verb+object (`VERB + [NOUN+NOUN]`, e.g. `悅-鳥性` -> `2-1-2`) cleanly separated.
+    1. Hard-binds explicit `B-/I-` morphological compounds (e.g. `月支`, `灞陵`, `巴東`) and fixed
+       classical disyllabic titles/compounds (e.g. `使君`, `先生`, `將軍`).
+    2. Within unmerged classical metrical 2-char slots (`[0:2]` for 5-char; `[0:2]`, `[2:4]` for 7-char),
+       forms natural 2-char cadences across modifier+noun (`山光`, `何人`), subject+predicate (`花明`,
+       `月暗`, `鴉啼`, `影亂`, `路穩`, `雲黯`), verb+object (`對酒`, `尋章`), verb+complement / parallel
+       predicates (`別易`, `會難`, `履堅`, `來出`, `漸老`), and prep+object (`以飲`).
+    3. Within the tail 3-char cadence (`[2:5]` for 5-char; `[4:7]` for 7-char), resolves natural `1-2`
+       or `2-1` (or `3`) sub-cadences without collapsing into `1-1-1` fragments.
     """
     L = len(text)
     if L == 0:
@@ -411,23 +496,37 @@ def derive_poetic_spans_and_rhythm(
     def _is_locked(pos: int) -> bool:
         return (pos > 0 and merge_right[pos - 1]) or (pos < L - 1 and merge_right[pos])
 
+    fixed_slots = (0, 3) if L == 5 else ((0, 2, 5) if L == 7 else ())
+    for fs in fixed_slots:
+        if fs + 1 < L and text[fs : fs + 2] in _FIXED_CLASSICAL_NOUN_COMPOUNDS:
+            if not _is_locked(fs) and not _is_locked(fs + 1):
+                merge_right[fs] = True
+
     def _can_pair_2slot(a: int) -> bool:
         ca, cb = coarse_ids[a], coarse_ids[a + 1]
-        fa, fb = fine_tags[a], fine_tags[a + 1]
-        # Pure function particles (`之`, `而`, `乎`, `者`, `也`) stay atomic
-        if ca in (8, 9, 10) or cb in (9, 10) or text[a] in "之而乎者也哉焉矣" or text[a + 1] in "之而乎者也哉焉矣":
+        fa = fine_tags[a]
+        # Pure structural conjunctions / modal particles (`之`, `而`, `乎`, `者`, `也`) stay atomic
+        if ca in (9, 10) or cb in (9, 10) or text[a] in "之而乎者也哉焉矣" or text[a + 1] in "之而乎者也哉焉矣":
             return False
-        # Nominal / numeral / proper-noun / attributive-adjective + noun compound (e.g. 山光, 天馬, 白雲, 高人, 兩個)
-        if ca in (0, 1, 3, 5) and cb in (0, 1, 5):
+        if text[a] == text[a + 1]:
+            return True
+        # Nominal / numeral / proper-noun / pronoun / attributive-adjective + noun compound (山光, 白雲, 兩個, 何人)
+        if ca in (0, 1, 3, 5, 6) and cb in (0, 1, 5):
+            return True
+        # Subject + Predicate 2-char metrical beat (花明, 月暗, 雲黯, 天低, 鴉啼, 影亂, 路穩)
+        if ca in (0, 1, 6) and cb in (2, 3):
             return True
         # Stative/participial modifier + Noun
         if ca == 2 and cb in (0, 1) and ("Degree=" in fa or "VerbForm=Part" in fa):
             return True
-        # 2-char Verb-Object disyllabic cadence at metrical 2-char slots (e.g. 對酒-當歌, 行樂-及時, 持杯-收水, 烹葵)
-        if ca == 2 and cb in (0, 1) and text[a] not in "有無為爲是":
+        # 2-char Verb-Object disyllabic cadence at metrical 2-char slots (對酒, 作吏, 除詩, 抱節, 無邊)
+        if ca == 2 and cb in (0, 1, 5, 6):
             return True
-        # Parallel or adverb+verb 2-char predicate (e.g. 來出, 飲餞, 雙飛, 即從, 便下)
-        if ca in (2, 3, 4, 7) and cb in (2, 3):
+        # Verb-complement / parallel predicates / adverb+predicate (別易, 會難, 履堅, 來出, 飲餞, 漸老, 但知)
+        if ca in (2, 3, 4, 5, 7) and cb in (2, 3, 7):
+            return True
+        # Preposition + nominalized/noun object in 2-char slot (以飲, 向晚, 臨水, 自古)
+        if ca == 8 and cb in (0, 1, 2, 5, 6):
             return True
         return False
 
@@ -436,27 +535,82 @@ def derive_poetic_spans_and_rhythm(
         if _is_locked(a) or _is_locked(a + 1) or _is_locked(a + 2):
             return
         c0, c1, c2 = coarse_ids[a], coarse_ids[a + 1], coarse_ids[a + 2]
-        # 1-2 Verb/Adverb/Preposition + 2-char Nominal/Modified Object (e.g. 悅-鳥性, 空-人心, 寧-長策, 盡-強名)
-        if c0 in (2, 4, 7, 8, 9) and c1 in (0, 1, 3, 5) and c2 in (0, 1):
+        ch0, ch1, ch2 = text[a], text[a + 1], text[a + 2]
+
+        # 0) Reduplication AA in tail-3 (e.g. 空-悠悠 `1-2`, 蕭蕭-下 `2-1`)
+        if ch1 == ch2 and ch1 not in "之而乎者也":
             merge_right[a + 1] = True
             return
-        if c0 in (2, 4, 7, 8) and c1 == 2 and c2 in (0, 1) and ("Degree=" in fine_tags[a + 1] or "VerbForm=Part" in fine_tags[a + 1]):
+        if ch0 == ch1 and ch0 not in "之而乎者也":
+            merge_right[a] = True
+            return
+
+        # 1) 2-1 Clause/Phrase + sentence-final modal particle (e.g. 春去-也, 歸去-也)
+        if (c2 == 10 or ch2 in "也矣乎哉焉耶兮耳歟邪") and ch0 not in "之而" and ch1 not in "之而":
+            merge_right[a] = True
+            return
+
+        # 2a) 1-2 Verb/Adverb/Aux/Preposition + 2-char Nominal/Modified Object (悅-鳥性, 籠-輕霧, 作-右字, 寧-長策)
+        if c0 in (2, 4, 7, 8, 9) and c1 in (0, 1, 3, 5, 6) and c2 in (0, 1):
             merge_right[a + 1] = True
             return
-        # 1-2 Noun/Pronoun Subject + Neg/Adv + Verb/Adj Predicate in tail-3 (e.g. 歌-不成, 時-已晚, 日-易昏, 天-將暮)
+        if c0 in (2, 4, 7, 8) and c1 == 2 and c2 in (0, 1) and (
+            "Degree=" in fine_tags[a + 1] or "VerbForm=Part" in fine_tags[a + 1]
+        ):
+            merge_right[a + 1] = True
+            return
+
+        # 2b) 1-2 Monosyllabic Adjectival Modifier + Coordinate/Fixed Disyllabic Noun (舊-湖海, 古-衣冠, 好-風光)
+        if c0 == 3 and c1 in (0, 1) and c2 in (0, 1):
+            tail2 = text[a + 1 : a + 3]
+            if (
+                tail2 in _COORDINATE_TAIL2_NOUNS
+                or tail2 in _FIXED_CLASSICAL_NOUN_COMPOUNDS
+                or ch0 in "舊新古故好佳美惡小大滿半共總盡獨別異諸群眾凡百"
+            ):
+                merge_right[a + 1] = True
+                return
+
+        # 3) 1-2 Noun/Pronoun Subject + Neg/Adv/Aux + Verb/Adj Predicate (天-將暮, 歌-不成, 時-已晚, 山-更幽)
         if c0 in (0, 1, 6) and (
-            c1 in (4, 7) or "VerbForm=Conv" in fine_tags[a + 1] or text[a + 1] in "不無未莫已旋欲豈可自轉更"
+            c1 in (4, 7)
+            or "VerbForm=Conv" in fine_tags[a + 1]
+            or ch1 in _TAIL_LEAD_PRED_CHARS
         ) and c2 in (2, 3):
             merge_right[a + 1] = True
             return
-        # 2-1 Nominal Subject/Modifier + Monosyllabic Predicate/Head (e.g. 山河-在, 草木-深, 雙飛-翼, 一點-通)
-        if (c0 in (0, 1, 3, 5) and c1 in (0, 1, 5)) or (c0 in (4, 5) and c1 == 2 and c2 in (0, 1)):
-            if text[a] not in "之而乎者也" and text[a + 1] not in "之而乎者也":
+
+        # 4) 1-2 Negation/Adverb/Aux Lead + 2-char Predicate/Clause (無-可奈, 有-誰如, 宜-頻到, 足-晏眠, 不-復返)
+        if (
+            c0 in (4, 7)
+            or (c0 == 2 and ("Polarity=Neg" in fine_tags[a] or ch0 in "有無莫未非"))
+        ) and c1 in (2, 3, 4, 6, 7) and c2 in (2, 3):
+            merge_right[a + 1] = True
+            return
+
+        # 5) V/Prep + Noun/Pron + V/Adj: perceptual/causative lead `1-2` (見-春羞) vs serial V-O + V `2-1` (如雪-亂, 開口-笑)
+        if c0 in (2, 8) and c1 in (0, 1, 6) and c2 in (2, 3):
+            if c0 == 2 and ch0 in _CLAUSE_TAKING_VERBS:
+                merge_right[a + 1] = True
+            else:
+                merge_right[a] = True
+            return
+
+        # 6) 2-1 Disyllabic Nominal/Numeral/Compound-Predicate + Monosyllabic Tail (山河-在, 千里-目, 重疊-翠, 淺深-清, 雙飛-翼)
+        if (
+            (c0 in (0, 1, 3, 5, 6) and c1 in (0, 1, 5))
+            or (c0 in (2, 3, 4, 5) and c1 in (2, 3) and c2 in (0, 1, 2, 3))
+        ):
+            if ch0 not in "之而乎者也" and ch1 not in "之而乎者也":
                 merge_right[a] = True
                 return
-        # 1-2 Adverb + 2-char Reduplicated/Compound Predicate (e.g. 空-悠悠, 不-復返)
-        if c0 == 4 and c1 in (2, 3, 4) and c2 in (2, 3):
-            merge_right[a + 1] = True
+
+        # 7) Fallback anti-fragmentation guard when no medial particle (`之/而/於/于`) splits tail-3
+        if ch0 not in "之而於于乎者也" and ch1 not in "之而於于乎者也" and ch2 not in "之而於于":
+            if c0 in (2, 4, 7, 8, 9):
+                merge_right[a + 1] = True
+            else:
+                merge_right[a] = True
 
     if L == 5:
         if not _is_locked(0) and not _is_locked(1) and _can_pair_2slot(0):
@@ -535,9 +689,58 @@ def decode_upos_sequence(text: str, pred_label_ids: list[int] | np.ndarray, id2l
         if "Polarity=Neg" in base or ch in CLASSICAL_NEG_CHARS:
             has_neg = True
 
-    # Causative / transitive verbal promotion at waist predicate slot ([S:2] + V_caus + [O:NOUN+NOUN], e.g. 潭影-空-人心)
     L = len(text)
+    # a1) Fixed classical disyllabic titles & nominal compounds (e.g. `使君` -> `[NOUN, NOUN]`)
+    fixed_slots = (0,) if L == 2 else ((0, 3) if L == 5 else ((0, 2, 5) if L == 7 else ()))
+    for fs in fixed_slots:
+        if fs + 1 < L and text[fs : fs + 2] in _FIXED_CLASSICAL_NOUN_COMPOUNDS:
+            coarse_ids[fs] = 0
+            coarse_ids[fs + 1] = 0
+            func_mask &= ~((1 << fs) | (1 << (fs + 1)))
+
+    # b) Numeral (`NUM=5`) + monosyllabic classical measure classifier + Noun (`0/1`) -> `0 (NOUN)`
+    #    Eliminates false `VerbForm=Part` / `Degree=Pos` -> `ADJ(3)` drift on `更上一層樓` (`層=NOUN`)!
+    for pos in range(1, L - 1):
+        if (coarse_ids[pos - 1] == 5 or text[pos - 1] in _CLASSICAL_NUMERAL_CHARS) and (
+            text[pos] in _CLASSICAL_MEASURE_NOUNS
+        ):
+            next_is_nominal = coarse_ids[pos + 1] in (0, 1) or (
+                pos in (1, 3)
+                and pos + 2 < L
+                and coarse_ids[pos + 1] == 3
+                and coarse_ids[pos + 2] in (0, 1)
+            )
+            if next_is_nominal:
+                if text[pos - 1] in _CLASSICAL_NUMERAL_CHARS:
+                    coarse_ids[pos - 1] = 5
+                    func_mask &= ~(1 << (pos - 1))
+                coarse_ids[pos] = 0
+                func_mask &= ~(1 << pos)
+
+    # a2) Temporal/antiquity attributive modifiers (`舊/新/古/故`) preceding nominal heads -> `3 (ADJ)`
+    #     (e.g. `使君家世【舊】湖海` where `lzh_kyoto` tags `舊` as `NOUN|Case=Tem`)
     waist = 2 if L == 5 else (4 if L == 7 else -1)
+    if (
+        waist >= 0
+        and text[waist] in "舊新古故"
+        and coarse_ids[waist] == 0
+        and coarse_ids[waist + 1] in (0, 1)
+        and coarse_ids[waist + 2] in (0, 1)
+        and text[waist + 1] not in "今昔古新舊故"
+    ):
+        coarse_ids[waist] = 3
+
+    mod_slots = (0,) if L == 5 else ((0, 2) if L == 7 else ())
+    for ms in mod_slots:
+        if (
+            text[ms] in "舊新故"
+            and coarse_ids[ms] == 0
+            and coarse_ids[ms + 1] in (0, 1)
+            and text[ms + 1] not in "今昔古新舊故時年歲日夜朝暮"
+        ):
+            coarse_ids[ms] = 3
+
+    # Causative / transitive verbal promotion at waist predicate slot ([S:2] + V_caus + [O:NOUN+NOUN], e.g. 潭影-空-人心)
     if (
         waist > 0
         and base_tags[waist] == "VERB|Degree=Pos"
@@ -554,6 +757,7 @@ def decode_upos_sequence(text: str, pred_label_ids: list[int] | np.ndarray, id2l
         func_mask |= 1 << fp
 
     spans, rhythm_str, rhythm_id = derive_poetic_spans_and_rhythm(text, fine_tags, coarse_ids)
+    segments = derive_poetic_segments(L, spans, rhythm_str)
     return UposTagResult(
         fine_tags=tuple(fine_tags),
         base_tags=tuple(base_tags),
@@ -563,6 +767,7 @@ def decode_upos_sequence(text: str, pred_label_ids: list[int] | np.ndarray, id2l
         word_spans=spans,
         rhythm_str=rhythm_str,
         rhythm_id=rhythm_id,
+        segments=segments,
     )
 
 

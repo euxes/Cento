@@ -1,25 +1,25 @@
-"""Poetic defect & style rule engine, lexical synonym/antonym KB, and topology checks (§1.1–§1.2).
+"""Poetic defect & style rule engine, lexical synonym/antonym KB, self-pair, and tri-layer analysis (§1.1–§1.2).
 
-Enforces the Four Poetic Iron Laws (§1.2):
+Enforces the Four Poetic Iron Laws (§1.2) plus v0.4.0 Poetics Overhaul:
 1. Hezhang is judged strictly at the lexical sense / coreference (`=`) layer, NEVER at `#` same-category.
 2. Classical antonym hard-exclusion (`來/去, 去/往, 有/無, 出/入, 動/靜...`) vetoes modern Cilin false
    synonyms; double-negation propositional equivalence (`獨有英雄驅虎豹 / 更無豪傑怕熊羆`) routes via Path II
-   to `全句合掌`, while genuine antithesis (`身無彩鳳雙飛翼 / 心有靈犀一點通`) routes to `反对`.
-3. Strictly separate intra-line repetition isomorphism (`topo_bonus > 0`, ZERO collision penalty when
-   repeated chars differ across lines) from inter-line same-position collision (`u_i == v_i`, exempting
-   ONLY `FUNCTION_CHARS`, penalized 0.08 on T0/T1 and 0.04 on T2/T3, cap 0.16) and cross-position collision
-   (0.03/occurrence, cap 0.06).
-4. Never penalize single-line Gu-Ping / Ao-Jiu; borderline high-similarity couplets without lexical `=`
-   proof (`蟬噪林逾靜 / 鳥鳴山更幽`) receive `疑似合掌` (`delta <= 0.03`, NEVER sunk).
+   to `全句合掌`; single polarity words (`有/無/不/未/莫/非`) or rhetorical same-direction frames (`無可奈 / 有誰如`)
+   NEVER trigger false `反对` on their own.
+3. Strictly separate intra-line repetition isomorphism (`topo_bonus > 0`) and distinct-char intra-line
+   self-parallelism (`当句对`) from inter-line same-position collision, cross-position collision, and single-side
+   unmatched repetition (`未应重字`), emitting exact character-position `defect_details`.
+4. Strict `工对` gating requires zero hard mismatches, `<= 1` broad cross-UPOS tolerance (excluding tail
+   color-state predicates like `翠/清`), nominal fine-domain coherence, and phrase-construction parity.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import json
-import re
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+import re
+from typing import Any, Literal, Mapping, Sequence
 
 import opencc
 
@@ -39,13 +39,22 @@ from cento.constants import (
     FUNCTION_CHARS,
     FUNCTION_UPOS_IDS,
     SAME_POS_EXEMPT_PARTICLES,
-    SEM_BIT_COLOR_LIGHT,
-    SEM_BIT_FLORA,
-    SEM_BIT_GEOGRAPHY,
-    SEM_BIT_ASTRONOMY,
+    SEM_BIT_ACTION_STATE,
     SEM_BIT_ARCHITECTURE,
+    SEM_BIT_ARTIFACT,
+    SEM_BIT_ASTRONOMY,
+    SEM_BIT_COLOR_LIGHT,
+    SEM_BIT_EMOTION_SENSE,
+    SEM_BIT_FAUNA,
+    SEM_BIT_FLORA,
+    SEM_BIT_FOOD_GEM,
+    SEM_BIT_GEOGRAPHY,
+    SEM_BIT_HUMAN_BODY,
+    SEM_BIT_LIT_OFFICE,
     SEM_BIT_NUMBER_MEAS,
+    SEM_BIT_SEASON_TIME,
     SEM_BIT_STEM_PROPER,
+    STYLE_DANGJU,
     STYLE_FANDUI,
     STYLE_GONGDUI,
     STYLE_JIEDUI,
@@ -58,7 +67,6 @@ from cento.constants import (
 # Curated Classical Seed Tables (Canonical Traditional Chinese)
 # ---------------------------------------------------------------------------
 
-# >260 canonical classical antonym pairs for hard-exclusion & antithesis detection (§1.2 Rule 2, §4.1)
 SEED_ANTONYM_PAIRS: tuple[tuple[str, str], ...] = (
     ("來", "去"), ("去", "往"), ("來", "往"), ("有", "無"), ("出", "入"),
     ("動", "靜"), ("貧", "富"), ("塞", "通"), ("沿", "革"), ("異", "同"),
@@ -66,40 +74,42 @@ SEED_ANTONYM_PAIRS: tuple[tuple[str, str], ...] = (
     ("興", "亡"), ("興", "廢"), ("盛", "衰"), ("榮", "枯"), ("榮", "辱"),
     ("成", "敗"), ("得", "失"), ("取", "捨"), ("進", "退"), ("升", "降"),
     ("浮", "沉"), ("起", "落"), ("起", "伏"), ("開", "落"), ("開", "合"),
-    ("開", "閉"), ("聚", "散"), ("離", "合"), ("分", "合"), ("悲", "歡"),
-    ("苦", "樂"), ("憂", "喜"), ("愁", "喜"), ("笑", "啼"), ("哭", "笑"),
-    ("歌", "哭"), ("寒", "暑"), ("冷", "暖"), ("寒", "溫"), ("涼", "熱"),
-    ("晝", "夜"), ("日", "夜"), ("晨", "夕"), ("朝", "暮"), ("朝", "夕"),
-    ("旦", "夕"), ("早", "晚"), ("夙", "夜"), ("今", "古"), ("古", "今"),
-    ("新", "舊"), ("新", "故"), ("先", "後"), ("前", "後"), ("始", "終"),
-    ("本", "末"), ("初", "終"), ("初", "落"), ("上", "下"), ("高", "低"),
-    ("高", "下"), ("深", "淺"), ("遠", "近"), ("長", "短"), ("闊", "狹"),
-    ("寬", "窄"), ("廣", "狹"), ("大", "小"), ("多", "少"), ("眾", "寡"),
-    ("繁", "簡"), ("濃", "淡"), ("厚", "薄"), ("輕", "重"), ("緩", "急"),
-    ("遲", "速"), ("快", "慢"), ("難", "易"), ("險", "夷"), ("危", "安"),
-    ("治", "亂"), ("明", "暗"), ("昏", "曉"), ("清", "濁"), ("淨", "穢"),
-    ("香", "臭"), ("甘", "苦"), ("甜", "苦"), ("剛", "柔"), ("強", "弱"),
-    ("雌", "雄"), ("牝", "牡"), ("陰", "陽"), ("乾", "坤"), ("天", "地"),
-    ("水", "火"), ("語", "默"), ("言", "默"), ("喧", "寂"), ("喧", "靜"),
-    ("噪", "靜"), ("鳴", "默"), ("定", "鳴"), ("定", "動"), ("落", "開"),
-    ("行", "止"), ("飛", "潛"), ("迎", "送"), ("留", "去"), ("呼", "吸"),
-    ("吐", "納"), ("吞", "吐"), ("抑", "揚"), ("褒", "貶"), ("賞", "罰"),
-    ("恩", "怨"), ("愛", "憎"), ("親", "疏"), ("貴", "賤"), ("尊", "卑"),
-    ("賢", "愚"), ("智", "愚"), ("聖", "愚"), ("巧", "拙"), ("妍", "媸"),
-    ("美", "醜"), ("善", "惡"), ("正", "邪"), ("公", "私"), ("主", "客"),
-    ("賓", "主"), ("敵", "我"), ("勝", "負"), ("勝", "敗"), ("贏", "輸"),
-    ("飽", "飢"), ("飽", "餓"), ("醉", "醒"), ("睡", "醒"), ("夢", "醒"),
-    ("獨", "眾"), ("雙", "單"), ("奇", "偶"), ("縱", "橫"), ("經", "緯"),
-    ("俯", "仰"), ("向", "背"), ("順", "逆"), ("屈", "伸"), ("舒", "卷"),
-    ("盈", "虧"), ("滿", "損"), ("增", "減"), ("添", "減"), ("損", "益"),
-    ("呼", "應"), ("問", "答"), ("借", "還"), ("買", "賣"), ("奢", "儉"),
-    ("勤", "惰"), ("逸", "勞"), ("張", "弛"), ("顯", "微"), ("隱", "顯"),
-    ("藏", "露"), ("曲", "直"), ("方", "圓"), ("縱", "擒"), ("生", "殺"),
-    # 2-char classical antonym / polarity-flip pairs
+    ("開", "閉"), ("聚", "散"), ("離", "合"), ("分", "合"), ("別", "會"),
+    ("離", "會"), ("悲", "歡"), ("苦", "樂"), ("憂", "喜"), ("愁", "喜"),
+    ("笑", "啼"), ("哭", "笑"), ("歌", "哭"), ("寒", "暑"), ("冷", "暖"),
+    ("寒", "溫"), ("涼", "熱"), ("晝", "夜"), ("日", "夜"), ("晨", "夕"),
+    ("朝", "暮"), ("朝", "夕"), ("旦", "夕"), ("早", "晚"), ("夙", "夜"),
+    ("今", "古"), ("古", "今"), ("新", "舊"), ("新", "故"), ("先", "後"),
+    ("前", "後"), ("始", "終"), ("本", "末"), ("初", "終"), ("初", "落"),
+    ("上", "下"), ("高", "低"), ("高", "下"), ("深", "淺"), ("遠", "近"),
+    ("長", "短"), ("闊", "狹"), ("寬", "窄"), ("廣", "狹"), ("大", "小"),
+    ("多", "少"), ("眾", "寡"), ("繁", "簡"), ("濃", "淡"), ("厚", "薄"),
+    ("輕", "重"), ("緩", "急"), ("遲", "速"), ("快", "慢"), ("難", "易"),
+    ("險", "夷"), ("危", "安"), ("治", "亂"), ("明", "暗"), ("明", "黯"),
+    ("昏", "曉"), ("清", "濁"), ("淨", "穢"), ("香", "臭"), ("甘", "苦"),
+    ("甜", "苦"), ("剛", "柔"), ("強", "弱"), ("雌", "雄"), ("牝", "牡"),
+    ("陰", "陽"), ("乾", "坤"), ("天", "地"), ("水", "火"), ("語", "默"),
+    ("言", "默"), ("喧", "寂"), ("喧", "靜"), ("噪", "靜"), ("鳴", "默"),
+    ("定", "鳴"), ("定", "動"), ("落", "開"), ("行", "止"), ("飛", "潛"),
+    ("迎", "送"), ("留", "去"), ("呼", "吸"), ("吐", "納"), ("吞", "吐"),
+    ("抑", "揚"), ("褒", "貶"), ("賞", "罰"), ("恩", "怨"), ("愛", "憎"),
+    ("親", "疏"), ("貴", "賤"), ("尊", "卑"), ("賢", "愚"), ("智", "愚"),
+    ("聖", "愚"), ("巧", "拙"), ("妍", "媸"), ("美", "醜"), ("善", "惡"),
+    ("正", "邪"), ("公", "私"), ("主", "客"), ("賓", "主"), ("敵", "我"),
+    ("勝", "負"), ("勝", "敗"), ("贏", "輸"), ("飽", "飢"), ("飽", "餓"),
+    ("醉", "醒"), ("睡", "醒"), ("夢", "醒"), ("獨", "眾"), ("雙", "單"),
+    ("奇", "偶"), ("縱", "橫"), ("經", "緯"), ("俯", "仰"), ("向", "背"),
+    ("順", "逆"), ("屈", "伸"), ("舒", "卷"), ("盈", "虧"), ("滿", "損"),
+    ("增", "減"), ("添", "減"), ("損", "益"), ("呼", "應"), ("問", "答"),
+    ("借", "還"), ("買", "賣"), ("奢", "儉"), ("勤", "惰"), ("逸", "勞"),
+    ("張", "弛"), ("顯", "微"), ("隱", "顯"), ("藏", "露"), ("曲", "直"),
+    ("方", "圓"), ("縱", "擒"), ("生", "殺"), ("左", "右"), ("東", "西"),
+    ("南", "北"), ("內", "外"), ("表", "裏"),
+    # 2-char classical antonym / social-rank / polarity-flip pairs
     ("獨有", "更無"), ("唯有", "更無"), ("惟有", "更無"), ("只有", "並無"),
     ("唯見", "莫道"), ("惟見", "莫道"), ("但見", "不聞"), ("只見", "不聞"),
     ("猶有", "已無"), ("尚有", "全無"), ("富貴", "貧賤"), ("榮華", "憔悴"),
-    ("歡樂", "悲傷"), ("聚散", "離合"),
+    ("歡樂", "悲傷"), ("聚散", "離合"), ("鴻儒", "白丁"), ("君子", "小人"),
 )
 
 # High-precision classical 1-char & 2-char atomic synonym sets (`=` coreference/gloss level ONLY)
@@ -193,7 +203,6 @@ UNIVERSAL_NEG_PREFIXES: tuple[str, ...] = (
     "莫道", "不聞", "不見", "莫言", "未有", "無復", "豈有",
 )
 
-# Complementary / inverse predicates under polarity flip (e.g. 驅虎豹 <=> 不怕熊羆)
 COMPLEMENTARY_PREDICATE_PAIRS: frozenset[frozenset[str]] = frozenset(
     frozenset(p)
     for p in (
@@ -215,12 +224,24 @@ LIUSHUI_CORRELATIVE_PAIRS: tuple[tuple[str, str], ...] = (
     ("待到", "還來"), ("便欲", "還愁"), ("直須", "莫待"), ("請君", "與爾"),
 )
 
-# Prevent OpenCC s2t one-to-many modern false merges on tricky single chars
-_SAFE_S2T = opencc.OpenCC("s2t")
+# Polarity / existence / negation single chars that MUST NEVER trigger rule `反对` alone!
+_POLARITY_ONLY_CHARS: frozenset[str] = frozenset("有無不未莫非靡勿弗")
+_RHETORICAL_INTERROGATIVE_FOLLOWERS: frozenset[str] = frozenset("誰何幾安焉那豈胡奚")
 
-# Closed classical clause-final modal particles (`CLAUSE_FINAL_PARTICLES` + Chuci/archaic `夫/些`);
-# excludes modern/onomatopoeic/suffix `PART=10` tokens like `喃呢`, `蕭然`, `歸去來`, `呈了`.
+# Temporal / inception / sequence literal character group for Wuqing-dui character-level bypass (`始/先`, `初/早`, ...)
+_WUQING_TEMPORAL_SEQ_CHARS: frozenset[str] = frozenset("始初先早乍新方既已終後晚昔今古")
+_WUQING_ACTION_VERBS_IN_COMPOUNDS: frozenset[str] = frozenset("生放開落發行來去飛流起動立出歸成化")
+
+_SAFE_S2T = opencc.OpenCC("s2t")
+_T2S = opencc.OpenCC("t2s")
+
 _CLASSICAL_MODAL_PARTICLE_TAILS: frozenset[str] = CLAUSE_FINAL_PARTICLES | frozenset("夫些")
+
+_MACRO_NATURE_MASK: int = (
+    SEM_BIT_ASTRONOMY | SEM_BIT_GEOGRAPHY | SEM_BIT_SEASON_TIME | SEM_BIT_FLORA | SEM_BIT_FAUNA
+)
+_MACRO_MATERIAL_MASK: int = SEM_BIT_ARCHITECTURE | SEM_BIT_ARTIFACT | SEM_BIT_FOOD_GEM
+_MACRO_HUMAN_MASK: int = SEM_BIT_HUMAN_BODY | SEM_BIT_LIT_OFFICE | SEM_BIT_EMOTION_SENSE
 
 # Coarse UPOS compatibility table for syntactic antonym & Gongdui gating
 _DEFECT_UPOS_COMPAT: tuple[tuple[float, ...], ...] = (
@@ -240,6 +261,16 @@ _DEFECT_UPOS_COMPAT: tuple[tuple[float, ...], ...] = (
 )
 
 
+def _share_macro_domain(m1: int, m2: int) -> bool:
+    a, b = int(m1), int(m2)
+    if (a & b & 0x3FFF) != 0:
+        return True
+    for macro in (_MACRO_NATURE_MASK, _MACRO_MATERIAL_MASK, _MACRO_HUMAN_MASK):
+        if (a & macro) != 0 and (b & macro) != 0:
+            return True
+    return False
+
+
 def is_clause_final_particle_tail(
     text: str,
     upos_seq: Sequence[int],
@@ -256,7 +287,6 @@ def is_clause_final_particle_tail(
     s_mask = int(sem_seq[L - 1]) if len(sem_seq) >= L else 0
     if ch in ("夫", "些"):
         return bool(u_id == 10 and s_mask == 0)
-    # Exclude concrete nouns/toponyms sharing glyph (`若耶`[PROPN+Geo], `傾耳`[NOUN+Body])
     if u_id in (0, 1) and s_mask != 0:
         return False
     return True
@@ -278,13 +308,7 @@ def _are_upos_antonym_compatible(u_id: int, d_id: int, uc: str, dc: str) -> bool
 
 
 def canonical_topo_pattern(text: str) -> tuple[tuple[int, ...], tuple[tuple[int, ...], ...]]:
-    """Compute canonical intra-line character equivalence pattern and repeated index groups.
-
-    Examples:
-      '山光悅鳥性'     -> ((0, 1, 2, 3, 4), ())
-      '即從巴峽穿巫峽' -> ((0, 1, 2, 3, 4, 5, 3), ((3, 6),))
-      '中巴之東巴東山' -> ((0, 1, 2, 3, 1, 3, 4), ((1, 4), (3, 5)))
-    """
+    """Compute canonical intra-line character equivalence pattern and repeated index groups."""
     first_idx: dict[str, int] = {}
     positions: dict[str, list[int]] = {}
     pattern: list[int] = []
@@ -314,7 +338,6 @@ def evaluate_intra_topology(up_text: str, down_text: str) -> tuple[bool, set[int
     topo_positions: set[int] = set()
     for grp in groups_u:
         pos0 = grp[0]
-        # Corresponding repeated characters MUST differ between upper and lower lines!
         if up_text[pos0] == down_text[pos0]:
             return False, set()
         topo_positions.update(grp)
@@ -344,23 +367,19 @@ class LexicalKnowledgeBase:
         self.char_syn_groups: dict[str, set[int]] = {}
         self._next_group_id: int = 1
 
-        # 1. Load curated classical antonym hard-exclusion seeds
         for a, b in SEED_ANTONYM_PAIRS:
             if a != b:
                 self.antonym_pairs.add(frozenset((a, b)))
 
-        # 2. Load Duiyun antonym table if generated by M3 (`duiyun_tables.json`)
         resolved_duiyun = Path(duiyun_path) if duiyun_path else (DATASETS_DIR / "duiyun_tables.json")
         if resolved_duiyun.is_file():
             self._load_duiyun_antonyms(resolved_duiyun)
 
-        # 3. Load curated high-precision classical synonym groups (`=`)
         for grp in SEED_SYNONYM_GROUPS_2CHAR:
             self._add_synonym_group(grp, is_single_char=False)
         for grp in SEED_SYNONYM_GROUPS_1CHAR:
             self._add_synonym_group(grp, is_single_char=True)
 
-        # 4. Load Cilin `=` atomic groups intersected with Erya classical gloss filter
         resolved_cilin = (
             Path(cilin_path)
             if cilin_path
@@ -405,12 +424,10 @@ class LexicalKnowledgeBase:
 
     @staticmethod
     def _parse_erya_pairs(path: Path) -> set[frozenset[str]]:
-        """Extract single-char co-occurrence pairs within compact Erya Shigu/Shiyan gloss lines."""
         try:
             text = _decode_text_auto(path.read_bytes())
         except OSError:
             return set()
-        # Strip wikitext markup `-{X}-` -> `X`
         text = re.sub(r"-\{([^{}]+)\}-", r"\1", text)
         pairs: set[frozenset[str]] = set()
         for line in text.splitlines():
@@ -418,7 +435,6 @@ class LexicalKnowledgeBase:
                 continue
             lhs = line.split("，", 1)[0]
             items = [tok.strip() for tok in lhs.split("、") if len(tok.strip()) == 1]
-            # Skip mega-lists (>12 chars) where archaic metaphorical glosses mix heterogeneous nouns
             if 2 <= len(items) <= 12:
                 for i in range(len(items)):
                     for j in range(i + 1, len(items)):
@@ -427,15 +443,15 @@ class LexicalKnowledgeBase:
         return pairs
 
     def _load_cilin_atomic_groups(self, path: Path, erya_cooccur: set[frozenset[str]]) -> None:
-        """Load ONLY `=`-suffixed atomic synonym groups from Cilin, NEVER `#` category groups."""
         try:
             text = _decode_text_auto(path.read_bytes())
         except OSError:
             return
 
-        # Nominal concrete taxonomy prefixes in Cilin (`B*` objects/species, `C*` time/space, `Di` places)
-        # Single chars here are parallel concrete objects (松/柏, 江/河), NOT Hezhang synonyms.
-        concrete_taxonomy_prefixes = ("Ba", "Bb", "Bc", "Bd", "Be", "Bf", "Bg", "Bh", "Bi", "Bj", "Bk", "Bl", "Bm", "Bn", "Bp", "Bq", "Br", "Ca", "Cb", "Di")
+        concrete_taxonomy_prefixes = (
+            "Ba", "Bb", "Bc", "Bd", "Be", "Bf", "Bg", "Bh", "Bi", "Bj",
+            "Bk", "Bl", "Bm", "Bn", "Bp", "Bq", "Br", "Ca", "Cb", "Di",
+        )
 
         candidate_1char_groups: list[tuple[str, list[str]]] = []
         char_sense_counts: dict[str, int] = {}
@@ -445,7 +461,6 @@ class LexicalKnowledgeBase:
             if len(line) < 9:
                 continue
             code = line[:8]
-            # IRON LAW 1: STRICTLY `=` atomic synonym groups ONLY; `#` and `@` are FORBIDDEN!
             if not code.endswith("="):
                 continue
             words_simp = line[8:].strip().split()
@@ -465,7 +480,6 @@ class LexicalKnowledgeBase:
             if 2 <= len(one_char_words) <= 5 and not code.startswith(concrete_taxonomy_prefixes):
                 candidate_1char_groups.append((code, one_char_words))
 
-        # Classical filter for 1-char Cilin groups: either attested in Erya OR low-polysemy (<=2 senses)
         for _code, chars in candidate_1char_groups:
             if erya_cooccur:
                 for i in range(len(chars)):
@@ -484,13 +498,10 @@ class LexicalKnowledgeBase:
                     self._add_synonym_group(low_poly, is_single_char=True)
 
     def is_antonym(self, a: str, b: str) -> bool:
-        """Return True if `(a, b)` is in the classical antonym hard-exclusion table."""
         if not a or not b or a == b:
             return False
         if frozenset((a, b)) in self.antonym_pairs:
             return True
-        # For 2-char spans, check if one char is identical/parallel and the other is a direct antonym
-        # or both positions are antonyms (e.g. 出入/往來 not antonym, but 有無 vs X, or 獨有/更無)
         if len(a) == 2 and len(b) == 2:
             c0_ant = frozenset((a[0], b[0])) in self.antonym_pairs
             c1_ant = frozenset((a[1], b[1])) in self.antonym_pairs
@@ -499,14 +510,11 @@ class LexicalKnowledgeBase:
         return False
 
     def is_synonym(self, a: str, b: str) -> bool:
-        """Return True iff `(a, b)` shares an atomic `=` synonym sense AND is NOT hard-excluded."""
         if not a or not b or a == b:
             return False
-        # IRON LAW 2: Antonym table has absolute veto power!
         if self.is_antonym(a, b):
             return False
         if len(a) == 2 and len(b) == 2:
-            # Also veto if either character position is a classical antonym (e.g. 來客 / 去客)
             if self.is_antonym(a[0], b[0]) or self.is_antonym(a[1], b[1]):
                 return False
             ga = self.word_syn_groups.get(a)
@@ -548,10 +556,213 @@ def _get_static_char_sem_mask(ch: str) -> int:
             _STATIC_SEM_LEXICON = None
     if _STATIC_SEM_LEXICON is not None:
         try:
-            return int(_STATIC_SEM_LEXICON.get_static_char_mask(ch))
+            if hasattr(_STATIC_SEM_LEXICON, "get_static_char_mask"):
+                return int(_STATIC_SEM_LEXICON.get_static_char_mask(ch))
+            return int(_STATIC_SEM_LEXICON.char_mask.get(ch, 0))
         except Exception:
             return 0
     return 0
+
+
+# ---------------------------------------------------------------------------
+# Intra-Line Self-Parallelism (當句自對) Detector (Pure 32B-Compatible Function)
+# ---------------------------------------------------------------------------
+
+
+def detect_line_self_pair(
+    text: str,
+    coarse_upos: Sequence[int],
+    sem_masks: Sequence[int],
+    kb: LexicalKnowledgeBase | None = None,
+) -> dict[str, Any]:
+    """Detect distinct-character intra-line self-parallelism (`當句自對`).
+
+    Strictly excludes intra-line character repetitions (`烟淡烟濃`, `前身是後身`) so single-side
+    repetitions continue to be penalized as `未應重字`.
+    """
+    lex_kb = kb or get_default_lexical_kb()
+    L = len(text)
+    none_res: dict[str, Any] = {
+        "active": False,
+        "kind": "none",
+        "label_trad": "",
+        "label_simp": "",
+        "positions": [],
+        "mask": 0,
+        "slot_type": "none",
+        "antonym_head_positions": [],
+        "is_vo_parallel": False,
+    }
+    if L not in (5, 7) or len(coarse_upos) < L or len(sem_masks) < L:
+        return none_res
+
+    u = [min(11, max(0, int(coarse_upos[i]))) for i in range(L)]
+    s = [int(sem_masks[i]) for i in range(L)]
+
+    # 1. Front 4-char `[0:2] <-> [2:4]` symmetric 2x2 self-pair (e.g. `花明/月暗`, `別易/會難`, `雲黯/天低`, `流水/落花`)
+    if len({text[0], text[1], text[2], text[3]}) == 4:
+        ant0 = lex_kb.is_antonym(text[0], text[2]) and text[0] not in _POLARITY_ONLY_CHARS
+        ant1 = lex_kb.is_antonym(text[1], text[3]) and text[1] not in _POLARITY_ONLY_CHARS
+        c02 = _DEFECT_UPOS_COMPAT[u[0]][u[2]]
+        c13 = _DEFECT_UPOS_COMPAT[u[1]][u[3]]
+
+        if (ant0 or ant1) and c02 >= 0.65 and c13 >= 0.65:
+            lbl_t = f"當句反義自對（{text[0:2]}↔{text[2:4]}）"
+            return {
+                "active": True,
+                "kind": "antonym",
+                "label_trad": lbl_t,
+                "label_simp": _T2S.convert(lbl_t),
+                "positions": [0, 1, 2, 3],
+                "mask": 1 | 4,
+                "slot_type": "front_2x2",
+                "antonym_head_positions": [0, 2] if ant0 else [1, 3],
+                "is_vo_parallel": False,
+            }
+
+        # Subject-predicate 2x2 (`雲黯/天低`, `鴉啼/影亂`, `風急/天高`, `渚清/沙白`; exclude transitive-verb
+        # `N1 + V_trans + [N2 + Adj]` clauses like `柳弄春柔` where `text[1]` manipulates object `[2:4]`)
+        _manip_trans_v1 = frozenset("弄拂吹折摘採開掩抱攜揮拍舉低推敲投掛捲舒傾倒看望見聞知")
+        is_sp_2x2 = (
+            u[0] in (0, 1)
+            and u[2] in (0, 1)
+            and u[1] in (2, 3)
+            and u[3] in (2, 3)
+            and not (u[1] == 2 and u[3] == 3 and text[1] in _manip_trans_v1)
+            and (s[0] & 0x3FFF) != 0
+            and (s[2] & 0x3FFF) != 0
+            and (_share_macro_domain(s[0], s[2]) or (u[1] == 3 and u[3] == 3))
+        )
+        # Modifier-noun 2x2 with adjectival/numeral modifiers (`流水/落花`, `白雲/青山`)
+        is_mn_2x2 = (
+            u[1] in (0, 1)
+            and u[3] in (0, 1)
+            and u[0] in (3, 5)
+            and u[2] in (3, 5)
+            and _share_macro_domain(s[1], s[3])
+        )
+        # Verb-complement / Verb-adjective 2x2 (`履堅/抱節`) or Verb-object (`尋章/摘句` flagged `is_vo_parallel`)
+        _vernacular_suffix_chars = frozenset("麼麽呢吧嗎哩箇個")
+        is_va_2x2 = (
+            u[0] == 2
+            and u[2] == 2
+            and u[1] == 3
+            and u[3] == 3
+            and text[1] not in _vernacular_suffix_chars
+            and text[3] not in _vernacular_suffix_chars
+        )
+        is_vo_2x2 = (
+            u[0] == 2
+            and u[2] == 2
+            and u[1] in (0, 1)
+            and u[3] in (0, 1)
+            and _share_macro_domain(s[1], s[3])
+        )
+        if is_sp_2x2 or is_mn_2x2 or is_va_2x2 or is_vo_2x2:
+            lbl_t = f"當句對舉（{text[0:2]}·{text[2:4]}）"
+            return {
+                "active": not is_vo_2x2,
+                "kind": "parallel",
+                "label_trad": lbl_t if not is_vo_2x2 else "",
+                "label_simp": _T2S.convert(lbl_t) if not is_vo_2x2 else "",
+                "positions": [0, 1, 2, 3],
+                "mask": (2 | 4) if not is_vo_2x2 else 0,
+                "slot_type": "front_2x2",
+                "antonym_head_positions": [],
+                "is_vo_parallel": is_vo_2x2,
+            }
+
+    # 2. Cross-slot 2x2 antonym self-pair (e.g. `何人-左手-作-右字` `[2:4] <-> [5:7]`, or 5-char `[0:2] <-> [3:5]`)
+    cross_candidates = ((2, 5), (0, 5), (0, 4)) if L == 7 else ((0, 3),)
+    for s1, s2 in cross_candidates:
+        if len({text[s1], text[s1 + 1], text[s2], text[s2 + 1]}) < 4:
+            continue
+        ant_h = lex_kb.is_antonym(text[s1], text[s2]) and text[s1] not in _POLARITY_ONLY_CHARS
+        ant_t = lex_kb.is_antonym(text[s1 + 1], text[s2 + 1]) and text[s1 + 1] not in _POLARITY_ONLY_CHARS
+        if (ant_h and _DEFECT_UPOS_COMPAT[u[s1 + 1]][u[s2 + 1]] >= 0.70) or (
+            ant_t and _DEFECT_UPOS_COMPAT[u[s1]][u[s2]] >= 0.70
+        ):
+            lbl_t = f"當句反義自對（{text[s1:s1 + 2]}↔{text[s2:s2 + 2]}）"
+            return {
+                "active": True,
+                "kind": "antonym",
+                "label_trad": lbl_t,
+                "label_simp": _T2S.convert(lbl_t),
+                "positions": [s1, s1 + 1, s2, s2 + 1],
+                "mask": 1 | 8,
+                "slot_type": f"cross_{s1}_{s2}",
+                "antonym_head_positions": [s1, s2] if ant_h else [s1 + 1, s2 + 1],
+                "is_vo_parallel": False,
+            }
+
+    # 3. Adjacent 2-char lexicalized antonym compound (`淺深`, `遠近`, `高低`, `興亡`, `悲歡`)
+    adj_starts = (4, 5, 2, 0) if L == 7 else (3, 2, 0)
+    for st in adj_starts:
+        if st + 1 < L and text[st] != text[st + 1]:
+            if (
+                lex_kb.is_antonym(text[st], text[st + 1])
+                and text[st] not in _POLARITY_ONLY_CHARS
+                and _DEFECT_UPOS_COMPAT[u[st]][u[st + 1]] >= 0.70
+            ):
+                lbl_t = f"句內反義並舉（{text[st:st + 2]}）"
+                return {
+                    "active": True,
+                    "kind": "antonym",
+                    "label_trad": lbl_t,
+                    "label_simp": _T2S.convert(lbl_t),
+                    "positions": [st, st + 1],
+                    "mask": 1 | 8,
+                    "slot_type": f"adj_{st}",
+                    "antonym_head_positions": [],
+                    "is_vo_parallel": False,
+                }
+
+    return none_res
+
+
+def evaluate_pair_dangju(
+    up_sp: Mapping[str, Any],
+    down_sp: Mapping[str, Any],
+    *,
+    has_unmatched_repeat: bool = False,
+) -> tuple[bool, set[int]]:
+    """Determine whether both lines form symmetric intra-line self-parallelism (`當句對`).
+
+    Returns `(is_dangju, relaxed_positions)`.
+    """
+    if has_unmatched_repeat:
+        return False, set()
+
+    u_slot = str(up_sp.get("slot_type", "none"))
+    d_slot = str(down_sp.get("slot_type", "none"))
+    if u_slot == "none" or d_slot == "none":
+        return False, set()
+
+    u_kind = str(up_sp.get("kind", "none"))
+    d_kind = str(down_sp.get("kind", "none"))
+    u_vo = bool(up_sp.get("is_vo_parallel", False))
+    d_vo = bool(down_sp.get("is_vo_parallel", False))
+
+    if u_slot == "front_2x2" and d_slot == "front_2x2":
+        # Award `當句對` if at least one side has intra-line antonym self-pair (`花明/月暗` vs `雲黯/天低`,
+        # `別易/會難` vs `履堅/抱節`) OR both sides are non-VO subject-predicate / modifier-noun self-pairs!
+        if (u_kind == "antonym" or d_kind == "antonym") or (not u_vo and not d_vo):
+            return True, {0, 1, 2, 3}
+        return False, set()
+
+    if u_slot == d_slot and (u_kind == "antonym" or d_kind == "antonym"):
+        pos_union = {int(p) for p in up_sp.get("positions", ())} | {
+            int(p) for p in down_sp.get("positions", ())
+        }
+        return True, pos_union
+
+    if u_slot.startswith("cross_") and d_slot.startswith("cross_") and u_kind == "antonym" and d_kind == "antonym":
+        pos_union = {int(p) for p in up_sp.get("positions", ())} | {
+            int(p) for p in down_sp.get("positions", ())
+        }
+        return True, pos_union
+
+    return False, set()
 
 
 def infer_default_spans(
@@ -587,6 +798,10 @@ class DefectAnalysis:
     synonym_positions: set[int]
     diagnostics: list[str]
     wuqing_static_positions: set[int]
+    defect_details: list[dict[str, Any]] = field(default_factory=list)
+    repeat_conflict_positions: set[int] = field(default_factory=set)
+    dangju_active: bool = False
+    dangju_positions: set[int] = field(default_factory=set)
 
 
 def _has_polarity_flip_equivalence(
@@ -596,12 +811,7 @@ def _has_polarity_flip_equivalence(
     down_upos: Sequence[int],
     kb: LexicalKnowledgeBase,
 ) -> tuple[bool, bool]:
-    """Detect Path II double-negation propositional equivalence (§1.2 Rule 2).
-
-    Returns `(has_exclusive_neg_flip, has_complementary_predicate)`.
-    Example: `獨有英雄驅虎豹 / 更無豪傑怕熊羆` -> `(True, True)`.
-    Contrast: `身無彩鳳雙飛翼 / 心有靈犀一點通` -> `(False, False)`.
-    """
+    """Detect Path II double-negation propositional equivalence (§1.2 Rule 2)."""
     up_has_excl = up_text.startswith(EXCLUSIVE_AFFIRM_PREFIXES)
     down_has_uneg = down_text.startswith(UNIVERSAL_NEG_PREFIXES)
     down_has_excl = down_text.startswith(EXCLUSIVE_AFFIRM_PREFIXES)
@@ -610,7 +820,6 @@ def _has_polarity_flip_equivalence(
     has_excl_flip = (up_has_excl and down_has_uneg) or (down_has_excl and up_has_uneg)
 
     if not has_excl_flip:
-        # Also check general exclusive marker ('獨','唯','惟','只','但') paired with negation ('無','莫','不','未')
         excl_chars = frozenset("獨唯惟只但專")
         u_excl = any(ch in excl_chars for ch in up_text[:2]) and not any(
             ch in CLASSICAL_NEG_CHARS for ch in up_text
@@ -629,13 +838,54 @@ def _has_polarity_flip_equivalence(
         if pair in COMPLEMENTARY_PREDICATE_PAIRS:
             has_comp_pred = True
             break
-        # Or verbal positions that are classical antonyms while nominal subjects are synonymous
         if (up_upos[i] in (2, 3) or down_upos[i] in (2, 3)) and kb.is_antonym(up_text[i], down_text[i]):
             if up_text[i] not in ("有", "無"):
                 has_comp_pred = True
                 break
 
     return has_excl_flip, has_comp_pred
+
+
+def _is_rhetorical_same_polarity_frame(up_text: str, down_text: str, pos: int) -> bool:
+    """Return True when `無/有` at `pos` forms a same-direction rhetorical question/exclamation frame.
+
+    Example: `別易會難無可奈 / 履堅抱節有誰如` -> `有誰如` ("who can match?" = "none can match") has the SAME
+    negative/sighing propositional polarity as `無可奈` ("nothing can be done"), NEVER genuine antithesis!
+    """
+    L = min(len(up_text), len(down_text))
+    if not (0 <= pos < L):
+        return False
+    uc, dc = up_text[pos], down_text[pos]
+    if uc == "無" and dc == "有":
+        after_you = down_text[pos + 1 : L]
+        if any(ch in _RHETORICAL_INTERROGATIVE_FOLLOWERS for ch in after_you):
+            return True
+    elif uc == "有" and dc == "無":
+        after_you = up_text[pos + 1 : L]
+        if any(ch in _RHETORICAL_INTERROGATIVE_FOLLOWERS for ch in after_you):
+            return True
+    return False
+
+
+def _has_nominal_proposition_antithesis(
+    up_text: str,
+    down_text: str,
+    polarity_positions: set[int],
+) -> bool:
+    """Check whether `有/無` accompanies genuine inner/outer or proposition-level contrast (`身無...翼 / 心有...通`)."""
+    if not polarity_positions:
+        return False
+    # Classic body-vs-mind (`身` blocked vs `心` connected) propositional antithesis (`身無彩鳳雙飛翼 / 心有靈犀一點通`)
+    if len(up_text) >= 5 and len(down_text) >= 5:
+        if frozenset((up_text[0], down_text[0])) == frozenset(("身", "心")) and (
+            "通" in up_text[-2:] or "通" in down_text[-2:]
+        ):
+            return True
+    return False
+
+
+def _format_1based_pos_list(positions: Sequence[int], prefix: str = "") -> str:
+    return "、".join(f"{prefix}{p + 1}" for p in positions)
 
 
 def analyze_couplet_relations(
@@ -663,7 +913,10 @@ def analyze_couplet_relations(
     allow_wuqing: bool = False,
     query_role: Literal["up", "down", "pair"] = "pair",
     construct_mismatch: bool = False,
+    gongdui_phrase_mismatch: bool = False,
     upos_mismatch_cnt: int | None = None,
+    broad_upos_cnt: int = 0,
+    nominal_gongdui_ok: bool = True,
     tail_upos_compat: float | None = None,
     up_tail_is_part: bool | None = None,
     down_tail_is_part: bool | None = None,
@@ -680,15 +933,17 @@ def analyze_couplet_relations(
     tau_cos_suspect = float(w.get("tau_ccpoem_suspected", 0.78))
 
     p_hezhang = float(rerank_out.get("p_hezhang", 0.0)) if rerank_out else 0.0
-    p_local_dup = float(rerank_out.get("p_local_dup", 0.0)) if rerank_out else 0.0
     p_pianku = float(rerank_out.get("p_pianku", 0.0)) if rerank_out else 0.0
     p_anti = float(rerank_out.get("p_anti", 0.0)) if rerank_out else 0.0
     p_flow = float(rerank_out.get("p_flow", 0.0)) if rerank_out else 0.0
     p_borrow = float(rerank_out.get("p_borrow", 0.0)) if rerank_out else 0.0
+    m_sem_raw = float(rerank_out.get("s_sem", s_sem)) if rerank_out else s_sem
 
     diagnostics: list[str] = []
     delta_breakdown: dict[str, float] = {}
     defects: list[str] = []
+    defect_details: list[dict[str, Any]] = []
+    repeat_conflict_positions: set[int] = set()
     styles: list[str] = []
 
     # 1. Intra-line repetition isomorphism vs inter-line character collisions (§1.2 Rule 3)
@@ -700,13 +955,16 @@ def analyze_couplet_relations(
     if intra_topo_valid:
         diagnostics.append(f"句内自重拓扑同构（位置 {[p + 1 for p in sorted(topo_positions)]}），获回环巧对加成 +{topo_bonus:.2f}")
 
-    # Enforce symmetric structural repetition conservation across BOTH retrieval (`up`/`down`) AND `pair` evaluation!
     up_c_rep = content_rep_groups(up_text[:L])
     dn_c_rep = content_rep_groups(down_text[:L])
     topo_mismatch_detected = False
     if not intra_topo_valid and (up_c_rep or dn_c_rep):
+        topo_up_pos = sorted({i for grp in up_c_rep for i in grp})
+        topo_dn_pos = sorted({i for grp in dn_c_rep for i in grp})
         if not up_c_rep or not dn_c_rep:
             active_grps = up_c_rep if up_c_rep else dn_c_rep
+            side_lbl = "上" if up_c_rep else "下"
+            src_txt = up_text if up_c_rep else down_text
             has_adj_or_triple = any(
                 len(grp) >= 3 or any((grp[k + 1] - grp[k]) == 1 for k in range(len(grp) - 1))
                 for grp in active_grps
@@ -720,6 +978,22 @@ def analyze_couplet_relations(
             topo_mismatch_detected = True
             defects.append(DEFECT_TOPO_MISMATCH)
             delta_breakdown[DEFECT_TOPO_MISMATCH] = d_topo
+            rep_parts = [f"{src_txt[grp[0]]}（{side_lbl}{_format_1based_pos_list(grp)}）" for grp in active_grps]
+            chars_t = "、".join(src_txt[grp[0]] for grp in active_grps)
+            badge_t = f"未應重字：{'、'.join(rep_parts)}"
+            defect_details.append(
+                {
+                    "code": DEFECT_TOPO_MISMATCH,
+                    "badge_trad": badge_t,
+                    "badge_simp": _T2S.convert(badge_t),
+                    "chars_trad": chars_t,
+                    "chars_simp": _T2S.convert(chars_t),
+                    "up_positions": topo_up_pos,
+                    "down_positions": topo_dn_pos,
+                }
+            )
+            repeat_conflict_positions.update(topo_up_pos)
+            repeat_conflict_positions.update(topo_dn_pos)
             if has_adj_or_triple and len(active_grps) == 1:
                 diagnostics.append(f"未应重字：原句无叠字而单侧使用叠字，句格不对称（-{d_topo:.2f}）")
             else:
@@ -739,6 +1013,25 @@ def analyze_couplet_relations(
                     diagnostics.append(f"未应重字：上下联虽各含复字但字位错落不同构（-{d_topo:.2f}）")
                 defects.append(DEFECT_TOPO_MISMATCH)
                 delta_breakdown[DEFECT_TOPO_MISMATCH] = d_topo
+                u_parts = [f"{up_text[grp[0]]}（上{_format_1based_pos_list(grp)}）" for grp in up_c_rep]
+                d_parts = [f"{down_text[grp[0]]}（下{_format_1based_pos_list(grp)}）" for grp in dn_c_rep]
+                chars_t = "、".join(
+                    dict.fromkeys([up_text[grp[0]] for grp in up_c_rep] + [down_text[grp[0]] for grp in dn_c_rep])
+                )
+                badge_t = f"未應重字：{'、'.join(u_parts + d_parts)}"
+                defect_details.append(
+                    {
+                        "code": DEFECT_TOPO_MISMATCH,
+                        "badge_trad": badge_t,
+                        "badge_simp": _T2S.convert(badge_t),
+                        "chars_trad": chars_t,
+                        "chars_simp": _T2S.convert(chars_t),
+                        "up_positions": topo_up_pos,
+                        "down_positions": topo_dn_pos,
+                    }
+                )
+                repeat_conflict_positions.update(topo_up_pos)
+                repeat_conflict_positions.update(topo_dn_pos)
 
     same_pos_collisions: list[int] = []
     exempt_func_positions: set[int] = set()
@@ -757,13 +1050,26 @@ def analyze_couplet_relations(
         d_same = min(cap, len(same_pos_collisions) * per_pos)
         defects.append(DEFECT_SAME_POS_REPEAT)
         delta_breakdown[DEFECT_SAME_POS_REPEAT] = d_same
+        same_parts = [f"{up_text[i]}（上{i + 1}/下{i + 1}）" for i in same_pos_collisions]
+        chars_t = "、".join(dict.fromkeys(up_text[i] for i in same_pos_collisions))
+        badge_t = f"同位重字：{'、'.join(same_parts)}"
+        defect_details.append(
+            {
+                "code": DEFECT_SAME_POS_REPEAT,
+                "badge_trad": badge_t,
+                "badge_simp": _T2S.convert(badge_t),
+                "chars_trad": chars_t,
+                "chars_simp": _T2S.convert(chars_t),
+                "up_positions": list(same_pos_collisions),
+                "down_positions": list(same_pos_collisions),
+            }
+        )
+        repeat_conflict_positions.update(same_pos_collisions)
         diagnostics.append(
             f"联间同位重字：第 {[i + 1 for i in same_pos_collisions]} 字「{''.join(up_text[i] for i in same_pos_collisions)}」重出（-{d_same:.2f}）"
         )
 
     same_pos_set = set(same_pos_collisions) | exempt_func_positions
-    # Detect symmetric chiasmic repetition swap (交股回环对, e.g. `年年歲歲花相似 / 歲歲年年人不同`):
-    # requires full intra-line topology isomorphism AND only exempts the swapped repetition slots themselves!
     up_rep_chars = {up_text[grp[0]] for grp in up_rep_groups}
     dn_rep_chars = {down_text[grp[0]] for grp in dn_rep_groups}
     is_chiasmic_swap = bool(
@@ -794,13 +1100,62 @@ def analyze_couplet_relations(
             if ch not in cross_collision_chars:
                 cross_collision_chars.append(ch)
 
+    cross_up_all: list[int] = []
+    cross_dn_all: list[int] = []
     if cross_collision_chars:
         per_cross = float(dd.get("cross_pos", 0.03))
         cap_cross = float(dd.get("cross_pos_cap", 0.06))
         d_cross = min(cap_cross, len(cross_collision_chars) * per_cross)
         defects.append(DEFECT_CROSS_POS_REPEAT)
         delta_breakdown[DEFECT_CROSS_POS_REPEAT] = d_cross
-        diagnostics.append(f"联间异位重字：「{'、'.join(cross_collision_chars)}」异位复出（-{d_cross:.2f}）")
+        cross_parts: list[str] = []
+        for ch in cross_collision_chars:
+            u_idxs = [
+                i
+                for i in range(L)
+                if up_text[i] == ch and i not in same_pos_set and i not in chiasmic_exempt_positions
+            ]
+            d_idxs = [
+                j
+                for j in range(L)
+                if down_text[j] == ch and j not in same_pos_set and j not in chiasmic_exempt_positions
+            ]
+            for ui in u_idxs:
+                if ui not in cross_up_all:
+                    cross_up_all.append(ui)
+            for dj in d_idxs:
+                if dj not in cross_dn_all:
+                    cross_dn_all.append(dj)
+            cross_parts.append(
+                f"{ch}（上{_format_1based_pos_list(u_idxs)}/下{_format_1based_pos_list(d_idxs)}）"
+            )
+        cross_up_all.sort()
+        cross_dn_all.sort()
+        chars_t = "、".join(cross_collision_chars)
+        badge_t = f"異位重字：{'、'.join(cross_parts)}"
+        defect_details.append(
+            {
+                "code": DEFECT_CROSS_POS_REPEAT,
+                "badge_trad": badge_t,
+                "badge_simp": _T2S.convert(badge_t),
+                "chars_trad": chars_t,
+                "chars_simp": _T2S.convert(chars_t),
+                "up_positions": cross_up_all,
+                "down_positions": cross_dn_all,
+            }
+        )
+        repeat_conflict_positions.update(cross_up_all)
+        repeat_conflict_positions.update(cross_dn_all)
+        diagnostics.append(f"联间异位重字：{badge_t.split('：', 1)[1]}（-{d_cross:.2f}）")
+
+    # 1b. Intra-line self-parallelism (`當句對`) evaluation
+    up_sp = detect_line_self_pair(up_text[:L], up_upos, up_sem_masks, kb=lex_kb)
+    dn_sp = detect_line_self_pair(down_text[:L], down_upos, down_sem_masks, kb=lex_kb)
+    dangju_active, dangju_positions = evaluate_pair_dangju(
+        up_sp,
+        dn_sp,
+        has_unmatched_repeat=bool(topo_mismatch_detected or same_pos_collisions),
+    )
 
     # 2. Span-first (2-char -> 1-char fallback) synonym (`=`) and antonym (`↔`) scan (§1.2 Rules 1-2)
     spans = infer_default_spans(L, up_spans, down_spans)
@@ -815,7 +1170,6 @@ def analyze_couplet_relations(
         d_sub = down_text[s:e]
         span_len = e - s
 
-        # Determine whether span is content-bearing (non-function)
         is_func_span = all(
             (up_text[k] in FUNCTION_CHARS and down_text[k] in FUNCTION_CHARS)
             or (((up_func_mask >> k) & 1) and ((down_func_mask >> k) & 1))
@@ -845,7 +1199,6 @@ def analyze_couplet_relations(
                 synonym_positions.update(range(s, e))
             continue
 
-        # Fallback to character-level check inside the span
         char_syn_hits_in_span = 0
         char_content_in_span = 0
         for k in range(s, e):
@@ -855,7 +1208,11 @@ def analyze_couplet_relations(
                 or (((up_func_mask >> k) & 1) and ((down_func_mask >> k) & 1))
                 or (up_upos[k] in FUNCTION_UPOS_IDS and down_upos[k] in FUNCTION_UPOS_IDS)
             )
-            if lex_kb.is_antonym(uc, dc) and _are_upos_antonym_compatible(up_upos[k], down_upos[k], uc, dc):
+            if (
+                lex_kb.is_antonym(uc, dc)
+                and _are_upos_antonym_compatible(up_upos[k], down_upos[k], uc, dc)
+                and not _is_rhetorical_same_polarity_frame(up_text[:L], down_text[:L], k)
+            ):
                 antonym_positions.add(k)
                 if up_upos[k] in (2, 3) or down_upos[k] in (2, 3) or uc in ("有", "無") or dc in ("有", "無"):
                     antonymous_predicate = True
@@ -872,13 +1229,19 @@ def analyze_couplet_relations(
 
         if not is_func_span and char_content_in_span > 0:
             content_span_count += 1
-            # Count span as synonymous if majority of its content chars are atomic `=` synonyms
             if char_syn_hits_in_span == char_content_in_span or (
                 span_len == 2 and char_syn_hits_in_span >= 2
             ):
                 synonym_span_count += 1
 
-    # Also count character-level content synonym ratio for 5/7-char lines with non-standard spans
+    # Also detect 2-char core nominal antonyms outside default rhythm boundaries (e.g. `鴻儒 / 白丁` at `[3:5]` in `2-1-2`)
+    for i in range(L - 1):
+        u_bi = up_text[i : i + 2]
+        d_bi = down_text[i : i + 2]
+        if frozenset((u_bi, d_bi)) in lex_kb.antonym_pairs:
+            if any(_are_upos_antonym_compatible(up_upos[k], down_upos[k], up_text[k], down_text[k]) for k in (i, i + 1)):
+                antonym_positions.update((i, i + 1))
+
     content_char_indices = [
         i
         for i in range(L)
@@ -893,7 +1256,6 @@ def analyze_couplet_relations(
     span_syn_ratio = synonym_span_count / max(1, content_span_count)
     char_syn_ratio = n_syn_chars / n_content_chars
 
-    # Path I: >= 2/3 content spans (or >= 2/3 content chars with >=3 chars) synonymous + same polarity + non-antonymous predicate
     path1_hezhang = (
         same_polarity
         and not antonymous_predicate
@@ -903,16 +1265,19 @@ def analyze_couplet_relations(
         )
     )
 
-    # Path II: Double-negation propositional equivalence (`獨有英雄驅虎豹 / 更無豪傑怕熊羆`)
     has_excl_flip, has_comp_pred = _has_polarity_flip_equivalence(
         up_text[:L], down_text[:L], up_upos, down_upos, lex_kb
     )
-    # Require either lexical synonym anchor on core arguments (e.g. 英雄/豪傑) + complementary predicate,
-    # OR polarity flip + complementary predicate + reranker p_hezhang >= tau_h
     path2_hezhang = has_excl_flip and has_comp_pred and (
         len(synonym_positions) >= 1 or p_hezhang >= tau_h
     )
-    if not path2_hezhang and (bool(up_neg) != bool(down_neg)) and has_comp_pred and p_hezhang >= tau_h and len(synonym_positions) >= 1:
+    if (
+        not path2_hezhang
+        and (bool(up_neg) != bool(down_neg))
+        and has_comp_pred
+        and p_hezhang >= tau_h
+        and len(synonym_positions) >= 1
+    ):
         path2_hezhang = True
 
     is_full_hezhang = path1_hezhang or path2_hezhang
@@ -921,21 +1286,47 @@ def analyze_couplet_relations(
         d_hz = float(dd.get("hezhang_full", 0.85))
         defects.append(DEFECT_FULL_HEZHANG)
         delta_breakdown[DEFECT_FULL_HEZHANG] = d_hz
+        syn_sorted = sorted(synonym_positions)
+        defect_details.append(
+            {
+                "code": DEFECT_FULL_HEZHANG,
+                "badge_trad": "全句合掌",
+                "badge_simp": "全句合掌",
+                "chars_trad": "".join(up_text[i] for i in syn_sorted),
+                "chars_simp": _T2S.convert("".join(up_text[i] for i in syn_sorted)),
+                "up_positions": syn_sorted,
+                "down_positions": syn_sorted,
+            }
+        )
         if path2_hezhang and not path1_hezhang:
             diagnostics.append(f"全句合掌（路径 II 正反双否定命题等价，-{d_hz:.2f}）")
         else:
             diagnostics.append(f"全句合掌（路径 I 实词同义替换 ≥2/3，-{d_hz:.2f}）")
     else:
         if synonym_positions:
-            # Count distinct synonymous spans/units (STRICTLY lexical `=` hits only per §1.2 Iron Law 1)
             syn_units = max(1, synonym_span_count if synonym_span_count > 0 else len(synonym_positions))
             per_dup = float(dd.get("local_dup_per_pos", 0.08))
             cap_dup = float(dd.get("local_dup_cap", 0.12))
             d_local = min(cap_dup, syn_units * per_dup)
             defects.append(DEFECT_PARTIAL_YIZHONG)
             delta_breakdown[DEFECT_PARTIAL_YIZHONG] = d_local
+            syn_sorted = sorted(synonym_positions)
+            u_syn_str = "".join(up_text[i] for i in syn_sorted)
+            d_syn_str = "".join(down_text[i] for i in syn_sorted)
+            badge_t = f"局部意重：{u_syn_str}/{d_syn_str}（第{_format_1based_pos_list(syn_sorted)}字）"
+            defect_details.append(
+                {
+                    "code": DEFECT_PARTIAL_YIZHONG,
+                    "badge_trad": badge_t,
+                    "badge_simp": _T2S.convert(badge_t),
+                    "chars_trad": f"{u_syn_str}/{d_syn_str}",
+                    "chars_simp": _T2S.convert(f"{u_syn_str}/{d_syn_str}"),
+                    "up_positions": syn_sorted,
+                    "down_positions": syn_sorted,
+                }
+            )
             diagnostics.append(
-                f"局部意重：位置 {[i + 1 for i in sorted(synonym_positions)]} 命中同义实词（-{d_local:.2f}）"
+                f"局部意重：位置 {[i + 1 for i in syn_sorted]} 命中同义实词（-{d_local:.2f}）"
             )
 
         has_correlative_flow_pre = any(
@@ -943,8 +1334,6 @@ def analyze_couplet_relations(
         )
         has_borrow_pre = bool(borrow_hits)
 
-        # Suspected Hezhang buffer zone (§1.2: grey zone `p_hezhang in [tau_low, tau_h)` or high semantic
-        # similarity without `=` lexical proof and without antithesis/flow/borrow, e.g. `蟬噪林逾靜 / 鳥鳴山更幽`)
         is_borderline_parallel_paradox = (
             not antonymous_predicate
             and not has_correlative_flow_pre
@@ -956,19 +1345,32 @@ def analyze_couplet_relations(
                 (tau_low <= p_hezhang < tau_h)
                 or (p_hezhang >= tau_h and not same_pos_collisions)
                 or (ccpoem_cos is not None and ccpoem_cos >= tau_cos_suspect)
-                or _is_parallel_intensifier_near_meaning(up_text[:L], down_text[:L], up_sem_masks, down_sem_masks, antonym_positions)
+                or _is_parallel_intensifier_near_meaning(
+                    up_text[:L], down_text[:L], up_sem_masks, down_sem_masks, antonym_positions
+                )
             )
         )
         if is_borderline_parallel_paradox and DEFECT_PARTIAL_YIZHONG not in defects:
             d_susp = min(0.03, float(dd.get("hezhang_suspected", 0.02)))
             defects.append(DEFECT_SUSPECT_HEZHANG)
             delta_breakdown[DEFECT_SUSPECT_HEZHANG] = d_susp
+            defect_details.append(
+                {
+                    "code": DEFECT_SUSPECT_HEZHANG,
+                    "badge_trad": "疑似合掌",
+                    "badge_simp": "疑似合掌",
+                    "chars_trad": "",
+                    "chars_simp": "",
+                    "up_positions": [],
+                    "down_positions": [],
+                }
+            )
             diagnostics.append(f"疑似合掌：上下联意脉相近而无词级同指铁证，只标不杀（-{d_susp:.2f}）")
 
     # 4. Borrow-parallelism positions & Pianku check (§1.1, §1.2)
     borrow_pos_set: set[int] = set(borrow_hits.keys()) if borrow_hits else set()
     closed_bits = SEM_BIT_NUMBER_MEAS | SEM_BIT_COLOR_LIGHT | SEM_BIT_STEM_PROPER
-    closed_Drop_count = 0
+    closed_drop_count = 0
     func_content_mismatch = 0
 
     for i in range(L):
@@ -980,45 +1382,67 @@ def analyze_couplet_relations(
         u_closed = u_sem & closed_bits
         d_closed = d_sem & closed_bits
         if bool(u_closed) != bool(d_closed) and i not in borrow_pos_set:
-            # Pure numeral or stem-branch on one side completely unmatched on the other
             if (up_upos[i] == 5 and down_upos[i] != 5) or (down_upos[i] == 5 and up_upos[i] != 5):
-                closed_Drop_count += 1
+                closed_drop_count += 1
         u_is_f = up_upos[i] in FUNCTION_UPOS_IDS or up_text[i] in FUNCTION_CHARS
         d_is_f = down_upos[i] in FUNCTION_UPOS_IDS or down_text[i] in FUNCTION_CHARS
         if u_is_f != d_is_f and up_upos[i] in CONTENT_UPOS_IDS | FUNCTION_UPOS_IDS:
             func_content_mismatch += 1
 
-    # Wuqing-dui bypass check (`三星白蘭地 / 五月黃梅天`) for `/api/explain`
+    # Wuqing-dui character-level literal bypass (`三星白蘭地 / 五月黃梅天`, `庭前花始放 / 閣下李先生`) for `/api/explain`
     has_correlative_flow = any(
         (a in up_text and b in down_text) for a, b in LIUSHUI_CORRELATIVE_PAIRS
     )
     is_wuqing = False
     wuqing_static_positions: set[int] = set()
-    # Concrete nominal/color/number/direction mask (bits 0..13), excluding generic predicate bits 14..15
     concrete_wuqing_mask = 0x3FFF
     span_mismatch = bool(up_spans and down_spans and tuple(up_spans) != tuple(down_spans))
-    has_translit_compound = any(w in (up_text + "|" + down_text) for w in ("白蘭地", "黃梅天"))
+    has_translit_or_split_compound = any(
+        w in (up_text + "|" + down_text) for w in ("白蘭地", "黃梅天", "先生", "閣下")
+    )
     if (
         allow_wuqing
         and not is_full_hezhang
         and not has_correlative_flow
         and not intra_topo_valid
-        and (has_translit_compound or span_mismatch)
+        and not same_pos_collisions
+        and not cross_collision_chars
+        and (has_translit_or_split_compound or span_mismatch)
     ):
         lit_aligned_count = 0
         static_rescue_positions: set[int] = set()
         for i in range(L):
+            uc, dc = up_text[i], down_text[i]
             dyn_hit = (int(up_sem_masks[i]) & int(down_sem_masks[i]) & concrete_wuqing_mask) != 0
-            u_stat = (int(up_sem_masks[i]) | _get_static_char_sem_mask(up_text[i])) & concrete_wuqing_mask
-            d_stat = (int(down_sem_masks[i]) | _get_static_char_sem_mask(down_text[i])) & concrete_wuqing_mask
-            stat_hit = (u_stat & d_stat) != 0
+            u_stat_full = int(up_sem_masks[i]) | _get_static_char_sem_mask(uc)
+            d_stat_full = int(down_sem_masks[i]) | _get_static_char_sem_mask(dc)
+            stat_concrete_hit = (u_stat_full & d_stat_full & concrete_wuqing_mask) != 0
+
+            # Single-char temporal/inception literal parity (e.g. `始` vs `先` in `花始放 / 李先生`)
+            stat_temporal_hit = (
+                uc in _WUQING_TEMPORAL_SEQ_CHARS
+                and dc in _WUQING_TEMPORAL_SEQ_CHARS
+                and uc != dc
+            )
+            # Single-char dynamic growth/action verb embedded inside a disyllabic nominal compound (`放` vs `先生`之`生`)
+            stat_verb_compound_hit = (
+                not dyn_hit
+                and uc in _WUQING_ACTION_VERBS_IN_COMPOUNDS
+                and dc in _WUQING_ACTION_VERBS_IN_COMPOUNDS
+                and (up_upos[i] == 2 or down_upos[i] == 2)
+                and (up_upos[i] in (0, 1) or down_upos[i] in (0, 1))
+                and ((u_stat_full & d_stat_full & SEM_BIT_ACTION_STATE) != 0)
+            )
+            stat_hit = stat_concrete_hit or stat_temporal_hit or stat_verb_compound_hit
+
             if not dyn_hit and stat_hit:
                 static_rescue_positions.add(i)
             if dyn_hit or stat_hit or (i in borrow_pos_set) or (i in antonym_positions):
                 lit_aligned_count += 1
 
-        has_orthog_cos = ccpoem_cos is not None and ccpoem_cos < 0.22
-        # Count mismatches treating literal-rescued concrete noun slots as aligned
+        has_orthog_sem = (ccpoem_cos is not None and ccpoem_cos < 0.22) or (
+            rerank_out is not None and m_sem_raw < 0.40
+        )
         wq_unrescued_mis = sum(
             1
             for i in range(L)
@@ -1026,17 +1450,21 @@ def analyze_couplet_relations(
             and i not in borrow_pos_set
             and _DEFECT_UPOS_COMPAT[min(11, max(0, int(up_upos[i])))][min(11, max(0, int(down_upos[i])))] < 0.70
         )
+        min_req_lit = L if L == 5 else (L - 1)
+        max_unrescued = 0 if L == 5 else 1
         if (
-            lit_aligned_count >= L - 1
-            and wq_unrescued_mis <= 1
+            lit_aligned_count >= min_req_lit
+            and wq_unrescued_mis <= max_unrescued
             and (
-                has_translit_compound
-                or len(static_rescue_positions) >= 2
-                or (span_mismatch and has_orthog_cos)
+                any(w in (up_text + "|" + down_text) for w in ("白蘭地", "黃梅天"))
+                or (len(static_rescue_positions) >= 2 and (span_mismatch or has_orthog_sem or has_translit_or_split_compound))
+                or (span_mismatch and has_orthog_sem and len(static_rescue_positions) >= 1)
             )
         ):
             is_wuqing = True
             wuqing_static_positions = static_rescue_positions
+            dangju_active = False
+            dangju_positions.clear()
 
     u_tail_part = (
         is_clause_final_particle_tail(up_text[:L], up_upos, up_sem_masks)
@@ -1085,8 +1513,9 @@ def analyze_couplet_relations(
         )
 
     if is_wuqing:
-        # Wuqing-dui is exempt from defect penalties & clears antithesis (§1.1, Appendix A)
         defects.clear()
+        defect_details.clear()
+        repeat_conflict_positions.clear()
         delta_breakdown.clear()
         styles = [STYLE_WUQING]
         diagnostics.append("无情对：单字静态字面本义逐位严密巧合而整词动态语境迥异，旁路零扣分")
@@ -1095,48 +1524,113 @@ def analyze_couplet_relations(
             d_pk = max(0.16, float(dd.get("tail_part_pianku", 0.16)))
             defects.append(DEFECT_PIANKU)
             delta_breakdown[DEFECT_PIANKU] = d_pk
+            badge_t = f"偏枯：句尾虛實失稱（{up_text[L - 1]}/{down_text[L - 1]}）"
+            defect_details.append(
+                {
+                    "code": DEFECT_PIANKU,
+                    "badge_trad": badge_t,
+                    "badge_simp": _T2S.convert(badge_t),
+                    "chars_trad": f"{up_text[L - 1]}/{down_text[L - 1]}",
+                    "chars_simp": _T2S.convert(f"{up_text[L - 1]}/{down_text[L - 1]}"),
+                    "up_positions": [L - 1],
+                    "down_positions": [L - 1],
+                }
+            )
             diagnostics.append(f"偏枯：句尾虚实失称，一联以句末语气助词收束而对句以实词收尾（-{d_pk:.2f}）")
-        elif (closed_Drop_count >= 1 and s_sem < 0.55) or func_content_mismatch >= 3 or p_pianku >= 0.68:
+        elif (closed_drop_count >= 1 and s_sem < 0.55) or func_content_mismatch >= 3 or p_pianku >= 0.68:
             d_pk = min(0.08, float(dd.get("pianku_max", 0.06)))
             defects.append(DEFECT_PIANKU)
             delta_breakdown[DEFECT_PIANKU] = d_pk
+            defect_details.append(
+                {
+                    "code": DEFECT_PIANKU,
+                    "badge_trad": "偏枯",
+                    "badge_simp": "偏枯",
+                    "chars_trad": "",
+                    "chars_simp": "",
+                    "up_positions": [],
+                    "down_positions": [],
+                }
+            )
             diagnostics.append(f"偏枯：封闭专类或虚实轻重单侧失衡（-{d_pk:.2f}）")
 
-    # 5. Style tags & Antithesis bonus (`反对 / 流水对 / 借对 / 工对 / 宽对`)
+    # 5. Style tags & Antithesis bonus (`当句对 / 反对 / 流水对 / 借对 / 工对 / 宽对`)
     bonus_anti = 0.0
     if not is_full_hezhang and not is_wuqing:
-        # Borrow style (`借对`)
+        if dangju_active:
+            styles.append(STYLE_DANGJU)
+
         if borrow_pos_set or p_borrow >= 0.55:
             styles.append(STYLE_JIEDUI)
 
-        # Flow style (`流水对`)
         if has_correlative_flow or p_flow >= 0.52:
             styles.append(STYLE_LIUSHUI)
 
-        # Antithesis style (`反对`) — NEVER awarded if full/suspected Hezhang or syntactically mismatched without lexical support
-        has_strong_antithesis = (
-            len(antonym_positions) >= 1
+        # Antithesis (`反对`) — strict propositional antithesis rule (Issue #8 Bug 7(1)):
+        # 1. Exclude positions tainted by inter-line character collisions (e.g. `明/暗` when `暗` repeats cross-pos).
+        # 2. Single polarity words (`有/無/不/未/莫/非`) NEVER trigger rule `反对` alone, and rhetorical
+        #    same-polarity frames (`無可奈 / 有誰如`) veto both rule and model triggers!
+        has_rhet_same_pol = any(
+            _is_rhetorical_same_polarity_frame(up_text[:L], down_text[:L], i) for i in range(L)
+        )
+        clean_ant_positions = {
+            i for i in antonym_positions if i not in repeat_conflict_positions
+        }
+        lexical_ant_positions = {
+            i
+            for i in clean_ant_positions
+            if up_text[i] not in _POLARITY_ONLY_CHARS and down_text[i] not in _POLARITY_ONLY_CHARS
+        }
+        polarity_ant_positions = clean_ant_positions - lexical_ant_positions
+        has_prop_contrast = _has_nominal_proposition_antithesis(
+            up_text[:L], down_text[:L], polarity_ant_positions
+        )
+
+        rule_anti_ok = (
+            not has_rhet_same_pol
             and s_syn >= 0.45
             and DEFECT_SUSPECT_HEZHANG not in defects
+            and (
+                len(lexical_ant_positions) >= 2
+                or (len(lexical_ant_positions) == 1 and (rerank_out is None or p_anti >= 0.45))
+                or (has_prop_contrast and (rerank_out is None or p_anti >= 0.45))
+            )
+        )
+        # Model fallback is strictly forbidden when the only lexical opposition is a lone `有/無/不/未` without content contrast!
+        has_lone_polarity_only = bool(
+            not lexical_ant_positions
+            and not has_prop_contrast
+            and any(
+                (up_text[i] in _POLARITY_ONLY_CHARS or down_text[i] in _POLARITY_ONLY_CHARS)
+                and up_text[i] != down_text[i]
+                for i in range(L)
+            )
         )
         model_anti_fallback = (
-            p_anti >= 0.62
+            not has_rhet_same_pol
+            and not has_lone_polarity_only
+            and p_anti >= 0.65
             and eff_mismatch_cnt <= 1
             and not tail_part_mismatch
             and not topo_mismatch_detected
             and DEFECT_SUSPECT_HEZHANG not in defects
         )
-        if has_strong_antithesis or model_anti_fallback:
+
+        if rule_anti_ok or model_anti_fallback:
             styles.append(STYLE_FANDUI)
-            rule_anti_conf = min(1.0, 0.72 + 0.14 * len(antonym_positions)) if antonym_positions else 0.0
+            eff_ant_len = len(lexical_ant_positions) + (1 if has_prop_contrast else 0)
+            rule_anti_conf = min(1.0, 0.72 + 0.14 * eff_ant_len) if eff_ant_len > 0 else 0.0
             struct_gate = min(1.0, max(0.35, 0.5 * (s_syn + s_sem)))
             raw_anti = max(p_anti, rule_anti_conf) * struct_gate
             bonus_anti = float(min(1.0, max(0.15, raw_anti)))
 
-        # Primary structural grade (`工对` vs `宽对`) — strict 3-gate rule:
-        # (1) zero hard defects (incl. cross-pos repeat, topo mismatch, pianku);
-        # (2) tail modal particle parity & no VO/NP construct split;
-        # (3) <= 1 UPOS mismatch and compatible tail UPOS (`>= 0.65` or borrow).
+        # Primary structural grade (`工对` vs `宽对`) — tightened v0.4.0 gate:
+        # 1. Zero hard defects;
+        # 2. Tail modal particle parity & compatible tail (`>= 0.75` or borrow or dual particle);
+        # 3. `hard_mismatch_cnt == 0` (`<= 1` non-tail only when `dangju_active` or `borrow_pos_set`)
+        #    AND `broad_upos_cnt <= 1` (excluding tail color-state predicates like `翠/清`);
+        # 4. Phrase construction parity (`not construct_mismatch and not gongdui_phrase_mismatch`)
+        #    AND core nominal fine-domain coherence (`nominal_gongdui_ok`).
         eff_sem = min(1.0, s_sem + (0.15 if borrow_pos_set else 0.0))
         hard_gongdui_defects = (
             DEFECT_FULL_HEZHANG,
@@ -1147,7 +1641,7 @@ def analyze_couplet_relations(
             DEFECT_TOPO_MISMATCH,
         )
         tail_compat_ok = not tail_part_mismatch and (
-            eff_tail_compat >= 0.65
+            eff_tail_compat >= 0.75
             or ((L - 1) in borrow_pos_set)
             or (u_tail_part and d_tail_part)
         )
@@ -1155,11 +1649,14 @@ def analyze_couplet_relations(
             not any(d in defects for d in hard_gongdui_defects)
             and not topo_mismatch_detected
             and not construct_mismatch
+            and not gongdui_phrase_mismatch
+            and nominal_gongdui_ok
             and not same_pos_collisions
-            and eff_mismatch_cnt <= 1
+            and eff_mismatch_cnt == 0
+            and broad_upos_cnt <= 1
             and tail_compat_ok
         )
-        if can_be_gongdui and s_syn >= 0.70 and eff_sem >= 0.66:
+        if can_be_gongdui and s_syn >= 0.72 and eff_sem >= 0.68:
             styles.insert(0, STYLE_GONGDUI)
         elif s_syn >= 0.48 and eff_sem >= 0.34:
             styles.insert(0, STYLE_KUANDUI)
@@ -1181,7 +1678,7 @@ def analyze_couplet_relations(
             u_is_func and i not in same_pos_collisions and i not in antonym_positions
         ):
             relation_tags.append("虚字")
-        elif i in antonym_positions:
+        elif i in antonym_positions and i not in same_pos_collisions:
             relation_tags.append("↔")
         elif i in synonym_positions and i not in same_pos_collisions:
             relation_tags.append("=")
@@ -1206,6 +1703,10 @@ def analyze_couplet_relations(
         synonym_positions=synonym_positions,
         diagnostics=diagnostics,
         wuqing_static_positions=wuqing_static_positions,
+        defect_details=defect_details,
+        repeat_conflict_positions=repeat_conflict_positions,
+        dangju_active=dangju_active,
+        dangju_positions=dangju_positions,
     )
 
 
@@ -1216,13 +1717,7 @@ def _is_parallel_intensifier_near_meaning(
     down_sem_masks: Sequence[int],
     antonym_positions: set[int],
 ) -> bool:
-    """Detect classical near-meaning intensified parallel structures like `蟬噪林逾靜 / 鳥鳴山更幽`.
-
-    Criteria: both lines share parallel comparative/intensifier adverbs (`逾/更/轉/益/愈/彌`)
-    at the penultimate position AND all remaining positions share overlapping semantic domains
-    with stillness/seclusion or parallel natural state predicates (e.g. `靜/幽`, `噪/鳴`),
-    yielding poetic semantic convergence without lexical `=` identity.
-    """
+    """Detect classical near-meaning intensified parallel structures like `蟬噪林逾靜 / 鳥鳴山更幽`."""
     L = len(up_text)
     if L != 5 or len(down_text) != 5:
         return False

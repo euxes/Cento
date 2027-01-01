@@ -274,3 +274,144 @@ def test_gitignore_excludes_external_and_processed_data() -> None:
         check=False,
     )
     assert proc.returncode == 0, f"data/ paths are not git-ignored: {proc.stderr}"
+
+
+def test_issue8_bug1_bert_ccpoem_nested_flatten_and_strict_root_check(tmp_path: Path) -> None:
+    """Issue #8 Bug 1: `ensure_bert_ccpoem` flattens `BERT_CCPoem_v1/BERT_CCPoem_v1/` + `__MACOSX/` and enforces root `config.json`."""
+    import zipfile
+    from scripts.download_assets import _normalize_bert_ccpoem_dir, ensure_bert_ccpoem
+
+    # 1. In-place repair of already-extracted nested directory (`BERT_CCPoem_v1/BERT_CCPoem_v1/*` + `__MACOSX/`)
+    target_dir = tmp_path / "BERT_CCPoem_v1"
+    nested_dir = target_dir / "BERT_CCPoem_v1"
+    macosx_dir = target_dir / "__MACOSX" / "BERT_CCPoem_v1"
+    nested_dir.mkdir(parents=True)
+    macosx_dir.mkdir(parents=True)
+
+    (nested_dir / "config.json").write_text('{"hidden_size": 512}', encoding="utf-8")
+    (nested_dir / "pytorch_model.bin").write_bytes(b"FAKE_WEIGHTS_BIN")
+    (nested_dir / "vocab.txt").write_text("[PAD]\n[UNK]\n[CLS]\n[SEP]\n春\n", encoding="utf-8")
+    (macosx_dir / "._config.json").write_bytes(b"APPLEDOUBLE")
+    (target_dir / ".DS_Store").write_bytes(b"DSSTORE")
+
+    info = ensure_bert_ccpoem(target_dir, force=False)
+    assert "vocab_sha256" in info and "config_sha256" in info
+    assert (target_dir / "config.json").is_file()
+    assert (target_dir / "pytorch_model.bin").is_file()
+    assert (target_dir / "vocab.txt").is_file()
+    assert not (target_dir / "__MACOSX").exists()
+    assert not (target_dir / "BERT_CCPoem_v1").exists()
+
+    # 2. Error-path closure: zip missing `config.json` MUST raise RuntimeError (no false-positive pass!)
+    bad_root = tmp_path / "bad_case"
+    bad_root.mkdir(parents=True)
+    bad_target = bad_root / "BERT_CCPoem_v1"
+    bad_zip = bad_root / "BERT_CCPoem_v1.zip"
+    with zipfile.ZipFile(bad_zip, "w") as zf:
+        zf.writestr("BERT_CCPoem_v1/vocab.txt", "[PAD]\n")
+        zf.writestr("BERT_CCPoem_v1/pytorch_model.bin", "WEIGHTS")
+        zf.writestr("__MACOSX/BERT_CCPoem_v1/._vocab.txt", "JUNK")
+
+    with pytest.raises(RuntimeError, match="config.json"):
+        ensure_bert_ccpoem(bad_target, force=False)
+
+    # Non-existent dir is a safe no-op
+    _normalize_bert_ccpoem_dir(tmp_path / "does_not_exist")
+
+
+def test_issue8_bug2_quickstart_pure_ascii_launchers_and_compliance_gates(tmp_path: Path) -> None:
+    """Issue #8 Bug 2 & Issue #7 Rec 5: `build_quickstart.py` emits 100% pure-ASCII launchers and rejects non-free files."""
+    from scripts.build_quickstart import (
+        assert_pure_ascii,
+        render_quickstart_md,
+        render_start_bat,
+        render_start_sh,
+        verify_bundle_compliance,
+    )
+
+    sh_txt = render_start_sh("0.4.0")
+    bat_txt = render_start_bat("0.4.0")
+    qs_md = render_quickstart_md("0.4.0")
+
+    # Byte-level `<= 127` ASCII verification
+    sh_bytes = assert_pure_ascii(sh_txt, label="start.sh")
+    bat_bytes = assert_pure_ascii(bat_txt, label="start.bat")
+    assert all(b <= 127 for b in sh_bytes)
+    assert all(b <= 127 for b in bat_bytes)
+    assert b"\r\n" in bat_bytes and b"cento.cli serve" in bat_bytes
+    assert b"cento.cli serve" in sh_bytes
+
+    # Non-ASCII must be rejected explicitly
+    with pytest.raises(ValueError, match="non-ASCII"):
+        assert_pure_ascii("echo 中文乱码", label="bad.bat")
+
+    # QUICKSTART.md must document one-command C=40 activation and root `config.json` nested-dir troubleshooting
+    assert "ensure_bert_ccpoem" in qs_md
+    assert "export_ccpoem_int8_onnx" in qs_md
+    assert "build_ccpoem_faiss_buckets" in qs_md
+    assert "data/external/BERT_CCPoem_v1/" in qs_md
+    assert "config.json" in qs_md
+
+    # Compliance gate must pass on clean skeleton and reject any prohibited academic/AGPL/personal files
+    bundle = tmp_path / "cento-v0.4.0-quickstart"
+    (bundle / "web" / "dist").mkdir(parents=True)
+    (bundle / "web" / "dist" / "index.html").write_text("<html></html>", encoding="utf-8")
+    (bundle / "start.sh").write_bytes(sh_bytes)
+    (bundle / "start.bat").write_bytes(bat_bytes)
+    (bundle / "QUICKSTART.md").write_text(qs_md, encoding="utf-8")
+    verify_bundle_compliance(bundle)
+
+    prohibited_relpaths = [
+        "data/external/BERT_CCPoem_v1/config.json",
+        "data/processed/buckets/7_P_ccpoem_sq8.faiss",
+        "data/processed/buckets/ccpoem_int8.onnx",
+        "data/external/profile_sources/同义词词林扩展版.txt",
+        "data/external/couplet-dataset/in.txt",
+        "data/feedback/feedback.sqlite",
+        "data/models/reranker_best.pt",
+    ]
+    for rel in prohibited_relpaths:
+        bad_file = bundle / rel
+        bad_file.parent.mkdir(parents=True, exist_ok=True)
+        bad_file.write_bytes(b"PROHIBITED")
+        try:
+            with pytest.raises(RuntimeError, match="prohibited"):
+                verify_bundle_compliance(bundle)
+        finally:
+            bad_file.unlink()
+
+
+def test_issue8_bug3_du_mu_erratum_and_stable_line_id_278611(corpus_conn: sqlite3.Connection) -> None:
+    """Issue #8 Bug 3: Du Mu's `湖南正初招李郢秀才` OCR typo `淺深情` is corrected to `淺深清` at invariant `line_id=278611`."""
+    total_lines = corpus_conn.execute("SELECT COUNT(*) FROM lines").fetchone()[0]
+    assert total_lines == 2_576_960, f"Corpus line count drifted from 2,576,960: got {total_lines}"
+
+    row = corpus_conn.execute(
+        """
+        SELECT l.line_id, l.poem_id, l.couplet_idx, l.side, l.text, l.norm_text,
+               p.dynasty, p.author, p.title, p.full_text
+        FROM lines l
+        JOIN poems p ON p.poem_id = l.poem_id
+        WHERE l.line_id = 278611
+        """
+    ).fetchone()
+    assert row is not None
+    assert row["author"] == "杜牧"
+    assert row["title"] == "湖南正初招李郢秀才"
+    assert row["text"] == "一溪寒水淺深清"
+    assert row["norm_text"] == "一溪寒水淺深清"
+    assert "千里暮山重疊翠，一溪寒水淺深清。" in row["full_text"]
+    assert "一溪寒水淺深情" not in row["full_text"]
+
+    # Upper line `line_id=278610` remains `千里暮山重疊翠`
+    up_row = corpus_conn.execute("SELECT norm_text FROM lines WHERE line_id = 278610").fetchone()
+    assert up_row is not None and up_row["norm_text"] == "千里暮山重疊翠"
+
+    # Variant table records the philological collation note
+    var_row = corpus_conn.execute(
+        "SELECT source, variant_text, diff_positions FROM line_variants WHERE line_id = 278611"
+    ).fetchone()
+    assert var_row is not None
+    assert var_row["source"] == "全唐詩卷522校勘（底本訛作情）"
+    assert var_row["variant_text"] == "一溪寒水淺深情"
+    assert var_row["diff_positions"] == "[6]"

@@ -287,6 +287,7 @@ FORBIDDEN_T2S_COLLAPSE_PAIRS: tuple[tuple[str, str], ...] = (
 # ---------------------------------------------------------------------------
 STYLE_GONGDUI: str = "工对"
 STYLE_KUANDUI: str = "宽对"
+STYLE_DANGJU: str = "当句对"
 STYLE_JIEDUI: str = "借对"
 STYLE_LIUSHUI: str = "流水对"
 STYLE_FANDUI: str = "反对"
@@ -295,6 +296,7 @@ STYLE_WUQING: str = "无情对"
 STYLE_TAGS: tuple[str, ...] = (
     STYLE_GONGDUI,
     STYLE_KUANDUI,
+    STYLE_DANGJU,
     STYLE_JIEDUI,
     STYLE_LIUSHUI,
     STYLE_FANDUI,
@@ -370,6 +372,7 @@ RELATION_TAGS: tuple[str, ...] = ("#", "=", "↔", "⟳", "虚字", "")
 TAG_DISPLAY_TRAD: dict[str, str] = {
     "工对": "工對",
     "宽对": "寬對",
+    "当句对": "當句對",
     "借对": "借對",
     "流水对": "流水對",
     "反对": "反對",

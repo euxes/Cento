@@ -4,7 +4,7 @@ Exact 32-Byte fixed-width record layout (`BUCKET_RECORD_DTYPE.itemsize == 32`):
   - `char_sig`      : `uint8[7]`  (7 B) — per position: `bit0..1 = tone_bits`, `bit2..5 = coarse_upos`, `bit6 = is_func`
   - `rhythm_neg`    : `uint8`     (1 B) — `bit0..5 = rhythm_id (0..63)`, `bit7 = neg_flag (0|1)`
   - `intra_topo_id` : `uint8`     (1 B) — `0` = all distinct, `1..255` = intra-line repetition equivalence ID
-  - `flags`         : `uint8`     (1 B) — `bit0 = tail_is_dual`, `bit1..4 = length (5 or 7)`
+  - `flags`         : `uint8`     (1 B) — `bit0 = tail_is_dual`, `bit1..3 = length (5 or 7)`, `bit4..7 = self_pair_mask`
   - `sem_masks`     : `uint16[7]` (14 B) — 16-bit classical semantic bitmask per char
   - `line_id`       : `int32`     (4 B) — contiguous primary key in `corpus.sqlite` (`0..N-1`)
   - `poem_id`       : `int32`     (4 B) — poem primary key in `corpus.sqlite`
@@ -126,9 +126,10 @@ def pack_char_sig(tone_bits: int, coarse_upos: int, is_func: int | bool) -> int:
 def unpack_record_profile(rec: np.void | Mapping[str, Any], length: int | None = None) -> dict[str, Any]:
     """Unpack a 32-Byte bucket record back into full M2 linguistic features in `O(1)`."""
     flags = int(rec["flags"])
-    L = int(length) if length is not None else ((flags >> 1) & 0x0F)
+    L = int(length) if length is not None else ((flags >> 1) & 0x07)
     if L not in VALID_LENGTHS:
         L = 7
+    self_pair_mask = (flags >> 4) & 0x0F
     csig = rec["char_sig"]
     sem = rec["sem_masks"]
     rhy_neg = int(rec["rhythm_neg"])
@@ -152,6 +153,7 @@ def unpack_record_profile(rec: np.void | Mapping[str, Any], length: int | None =
         "has_neg_polarity": bool(rhy_neg & 0x80),
         "rhythm_id": rhy_neg & 0x3F,
         "intra_topo_id": int(rec["intra_topo_id"]),
+        "self_pair_mask": self_pair_mask,
     }
 
 
@@ -233,6 +235,7 @@ def build_structural_buckets(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     npz_path = p_dir / "corpus_profiles.npz"
+    self_pair: np.ndarray | None = None
     if (p_dir / "lengths.npy").is_file():
         lengths = np.load(p_dir / "lengths.npy", mmap_mode="r")
         tone_bits = np.load(p_dir / "tone_bits.npy", mmap_mode="r")
@@ -243,6 +246,8 @@ def build_structural_buckets(
         intra_topo_id = np.load(p_dir / "intra_topo_id.npy", mmap_mode="r")
         sem_masks = np.load(p_dir / "sem_masks.npy", mmap_mode="r")
         poem_ids = np.load(p_dir / "poem_ids.npy", mmap_mode="r")
+        if (p_dir / "self_pair.npy").is_file():
+            self_pair = np.load(p_dir / "self_pair.npy", mmap_mode="r")
     elif npz_path.is_file():
         npz = np.load(npz_path)
         lengths = npz["lengths"]
@@ -254,6 +259,8 @@ def build_structural_buckets(
         intra_topo_id = npz["intra_topo_id"]
         sem_masks = npz["sem_masks"]
         poem_ids = npz["poem_ids"]
+        if "self_pair" in npz:
+            self_pair = npz["self_pair"]
     else:
         raise FileNotFoundError(f"M2 profile arrays not found in {p_dir}")
 
@@ -301,7 +308,11 @@ def build_structural_buckets(
                 recs["rhythm_neg"] = packed_rhy_neg[sel]
                 recs["intra_topo_id"] = intra_topo_id[sel].astype(np.uint8)
                 tail_is_dual = (t_clamped[sel, L - 1] == TONE_BIT_BOTH).astype(np.uint8)
-                recs["flags"] = tail_is_dual | np.uint8(L << 1)
+                if self_pair is not None:
+                    sp_bits = np.left_shift(np.bitwise_and(self_pair[sel], 0x0F).astype(np.uint8), np.uint8(4))
+                else:
+                    sp_bits = np.uint8(0)
+                recs["flags"] = tail_is_dual | np.uint8(L << 1) | sp_bits
                 recs["sem_masks"] = sem_masks[sel, :7].astype(np.uint16)
                 recs["line_id"] = all_line_ids[sel]
                 recs["poem_id"] = poem_ids[sel].astype(np.int32)
@@ -571,7 +582,9 @@ class BucketScanner:
             self._p01[s:e] = cs[:, 0].astype(np.uint16) | np.left_shift(cs[:, 1].astype(np.uint16), 7)
             self._p23[s:e] = cs[:, 2].astype(np.uint16) | np.left_shift(cs[:, 3].astype(np.uint16), 7)
             self._p45[s:e] = cs[:, 4].astype(np.uint16) | np.left_shift(cs[:, 5].astype(np.uint16), 7)
-            self._p6r[s:e] = cs[:, 6].astype(np.uint16) | np.left_shift((rn & np.uint8(0x3F)).astype(np.uint16), 7)
+            rhy4 = (rn & np.uint8(0x0F)).astype(np.uint16)
+            sp3 = (np.right_shift(sub["flags"], np.uint8(4)) & np.uint8(0x07)).astype(np.uint16)
+            self._p6r[s:e] = cs[:, 6].astype(np.uint16) | np.left_shift(rhy4 | np.left_shift(sp3, 4), 7)
             self._neg_col[s:e] = np.right_shift(rn, np.uint8(7))
             t_col = sub["intra_topo_id"]
             self._topo_col[s:e] = t_col
@@ -653,6 +666,7 @@ class BucketScanner:
         intra_topo_id: int,
         inferred_role: str,
         has_neg_polarity: bool = False,
+        self_pair_mask: int = 0,
         top_k_a: int = 80,
         borrows: Sequence[BorrowExpansion] = (),
         top_k_b: int = 20,
@@ -667,7 +681,7 @@ class BucketScanner:
         L = self.length
         w_pos, w_sem, w_tone = _position_weights(L)
         w_sem = w_sem.copy()
-        q_rhy = int(rhythm_id) & 0x3F
+        q_rhy = int(rhythm_id) & 0x0F
 
         pos_luts = [np.zeros(128, dtype=np.float32) for _ in range(7)]
         q_sem = np.zeros(7, dtype=np.uint16)
@@ -757,8 +771,30 @@ class BucketScanner:
                     # Small in-memory synthetic unit-test arrays (which may use unsorted fixture `line_id`s)
                     excluded_bpos = np.flatnonzero(np.isin(lid_col, excl_arr)).astype(np.int64)
 
-        rhy_lut = np.zeros(64, dtype=np.float32)
-        rhy_lut[q_rhy] = np.float32(0.75)
+        # Combined 7-bit `(rhythm_id[4b] | self_pair_sig[3b])` LUT (128 entries -> 16384-entry `lut6r`)
+        rhy_base = np.zeros(16, dtype=np.float32)
+        if L == 5 and q_rhy in (0, 1):
+            for compat_r in (0, 1):
+                rhy_base[compat_r] = np.float32(0.25)
+        elif L == 7 and q_rhy in (7, 8, 9):
+            for compat_r in (7, 8, 9):
+                rhy_base[compat_r] = np.float32(0.28)
+        rhy_base[q_rhy] = np.float32(0.85)
+
+        q_sp_kind = int(self_pair_mask) & 0x03
+        q_sp_front = (int(self_pair_mask) >> 2) & 0x01
+        sp_bonus = np.zeros(8, dtype=np.float32)
+        if q_sp_kind != 0:
+            for c_sp in range(1, 8):
+                c_kind = c_sp & 0x03
+                c_front = (c_sp >> 2) & 0x01
+                same_slot = c_front == q_sp_front
+                if c_kind == 1:
+                    sp_bonus[c_sp] = np.float32(1.75 if same_slot else 1.35)
+                elif c_kind == 2:
+                    sp_bonus[c_sp] = np.float32(1.15 if same_slot else 0.85)
+
+        rhy_lut = (rhy_base[None, :] + sp_bonus[:, None]).ravel().astype(np.float32)
 
         q_topo = int(intra_topo_id) & 0xFF
         topo_row_i16 = _TOPO_AFFINITY_I16[L][q_topo]

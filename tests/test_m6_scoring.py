@@ -1061,4 +1061,176 @@ def test_issue5_poetic_gates_topo_particle_gongdui_fandui_and_score_cap() -> Non
     assert compute_rule_structural_scores(with_spans, dn_no_spans) == compute_rule_structural_scores(without_spans, dn_no_spans)
 
 
+def test_v040_poetics_overhaul_all_gates() -> None:
+    """Comprehensive v0.4.0 regression tests for Issue #7 & Issue #8 poetic scoring & tri-layer gates."""
+    from cento.constants import (
+        DEFECT_PIANKU,
+        DEFECT_TOPO_MISMATCH,
+        MODELS_DIR,
+        STYLE_DANGJU,
+        STYLE_KUANDUI,
+    )
+
+    if not (MODELS_DIR / "upos_int8.onnx").is_file():
+        pytest.skip("upos_int8.onnx not yet built")
+
+    from cento.profile.profiler import LineProfiler
+
+    prof = LineProfiler()
+    scorer = CoupletScorer()
+
+    # 1. Du Mu tail color-state compatibility (`千里暮山重疊翠 / 一溪寒水淺深清` -> `工对` + tail `謂詞通對`)
+    exp_dumu = scorer.explain_pair(
+        prof.profile_line("千里暮山重疊翠"),
+        prof.profile_line("一溪寒水淺深清"),
+        rerank_out={"s_syn": 0.978, "s_sem": 0.960},
+    )
+    assert STYLE_GONGDUI in exp_dumu["styles"]
+    assert STYLE_JIEDUI not in exp_dumu["styles"]
+    assert exp_dumu["origin_is_parallel"] is True
+    assert exp_dumu["char_grid"][6]["upos_match"] is True
+    assert exp_dumu["char_grid"][6]["upos_match_level"] == "broad"
+    assert exp_dumu["char_grid"][6]["upos_match_label_trad"] == "謂詞通對"
+
+    # 2. Tightened `工对` phrase-construction & nominal-coherence gates (Issue #7 §1.3 & §3)
+    exp_fengqing = scorer.explain_pair(
+        prof.profile_line("風情漸老見春羞"),
+        prof.profile_line("世事但知開口笑"),
+        rerank_out={"s_syn": 0.981, "s_sem": 0.966},
+    )
+    assert STYLE_GONGDUI not in exp_fengqing["styles"]
+    assert STYLE_KUANDUI in exp_fengqing["styles"]
+
+    exp_zuixiang = scorer.explain_pair(
+        prof.profile_line("醉鄉路穩宜頻到"),
+        prof.profile_line("望苑朝稀足晏眠"),
+        rerank_out={"s_syn": 0.962, "s_sem": 0.939},
+    )
+    assert STYLE_GONGDUI not in exp_zuixiang["styles"]
+    assert STYLE_KUANDUI in exp_zuixiang["styles"]
+
+    # 3. `反对` false-trigger elimination & `当句对` award (Issue #8 Bug 7(1) & Issue #7 §1)
+    exp_bieyi = scorer.explain_pair(
+        prof.profile_line("別易會難無可奈"),
+        prof.profile_line("履堅抱節有誰如"),
+        rerank_out={"s_syn": 0.959, "s_sem": 0.926, "p_anti": 0.109},
+    )
+    assert STYLE_FANDUI not in exp_bieyi["styles"]
+    assert exp_bieyi["bonus_anti"] == 0.0
+    assert STYLE_DANGJU in exp_bieyi["styles"]
+    assert "當句對" in exp_bieyi["styles_trad"]
+
+    # `談笑有鴻儒 / 往來無白丁` retains `反对` via `鴻儒/白丁` core nominal antithesis + `p_anti >= 0.80`
+    exp_tanxiao = scorer.explain_pair(
+        prof.profile_line("談笑有鴻儒"),
+        prof.profile_line("往來無白丁"),
+        rerank_out={"s_syn": 0.926, "s_sem": 0.876, "p_anti": 0.827},
+    )
+    assert STYLE_FANDUI in exp_tanxiao["styles"]
+    assert STYLE_JIEDUI in exp_tanxiao["styles"]
+    assert exp_tanxiao["bonus_anti"] > 0.0
+
+    # `花明月暗籠輕霧 / 雲黯天低結暝陰` gets `当句对`, while `烟淡烟濃遠近秋` remains `未应重字` without `当句对`!
+    exp_dangju = scorer.explain_pair(
+        prof.profile_line("花明月暗籠輕霧"),
+        prof.profile_line("雲黯天低結暝陰"),
+        rerank_out={"s_syn": 0.978, "s_sem": 0.967},
+    )
+    assert STYLE_DANGJU in exp_dangju["styles"]
+    assert STYLE_GONGDUI in exp_dangju["styles"]
+
+    exp_yandan = scorer.explain_pair(
+        prof.profile_line("花明月暗籠輕霧"),
+        prof.profile_line("烟淡烟濃遠近秋"),
+        rerank_out={"s_syn": 0.963, "s_sem": 0.938},
+    )
+    assert DEFECT_TOPO_MISMATCH in exp_yandan["defects"]
+    assert STYLE_DANGJU not in exp_yandan["styles"]
+    assert exp_yandan["origin_is_parallel"] is False
+    assert exp_yandan["defect_details"][0]["badge_trad"] == "未應重字：烟（下1、3）"
+    assert [i for i, c in enumerate(exp_yandan["char_grid"]) if c["repeat_conflict"]] == [0, 2]
+
+    # 4. Register de-biasing (`繞樹藏身打雀兒`), cross-repeat anti-collapse (`撥草瞻風尋劍客`), and `欲窮千里目` recovery
+    exp_quers = scorer.explain_pair(
+        prof.profile_line("繞樹藏身打雀兒"),
+        prof.profile_line("尋章摘句老鵰蟲"),
+        rerank_out={"s_syn": 0.788, "s_sem": 0.706},
+    )
+    assert exp_quers["total_score"] >= 0.82
+
+    exp_bacao = scorer.explain_pair(
+        prof.profile_line("撥草瞻風尋劍客"),
+        prof.profile_line("尋章摘句老鵰蟲"),
+        rerank_out={"s_syn": 0.433, "s_sem": 0.333, "p_local_dup": 0.966},
+    )
+    assert exp_bacao["s_syn"] >= 0.88
+    assert exp_bacao["total_score"] >= 0.74
+    assert DEFECT_CROSS_POS_REPEAT in exp_bacao["defects"]
+    assert exp_bacao["defect_details"][0]["badge_trad"] == "異位重字：尋（上5/下1）"
+    assert exp_bacao["defect_details"][0]["badge_simp"] == "异位重字：寻（上5/下1）"
+    assert exp_bacao["defect_details"][0]["up_positions"] == [4]
+    assert exp_bacao["defect_details"][0]["down_positions"] == [0]
+    assert [i for i, c in enumerate(exp_bacao["char_grid"]) if c["repeat_conflict"]] == [0, 4]
+
+    exp_yuqiong = scorer.explain_pair(
+        prof.profile_line("欲窮千里目"),
+        prof.profile_line("更上一層樓"),
+        rerank_out={"s_syn": 0.880, "s_sem": 0.803},
+    )
+    assert STYLE_LIUSHUI in exp_yuqiong["styles"]
+    assert exp_yuqiong["total_score"] >= 0.85
+    assert exp_yuqiong["char_grid"][0]["upos_match_label_trad"] == "虛詞通對"
+    assert exp_yuqiong["char_grid"][3]["upos_match_level"] == "exact"
+
+    # 5. Controlled MC homophone borrows (`珠→朱`, `楊→羊`), Wuqing-dui (`庭前花始放 / 閣下李先生`), and riddle rejection
+    exp_majiao = scorer.explain_pair(
+        prof.profile_line("馬驕珠汗落"),
+        prof.profile_line("胡舞白題斜"),
+        rerank_out={"s_syn": 0.770, "s_sem": 0.643},
+    )
+    assert STYLE_JIEDUI in exp_majiao["styles"]
+    assert any(b["char_trad"] == "珠" and "朱" in b["note_trad"] for b in exp_majiao["tri_layer"]["borrow_notes"])
+
+    exp_churen = scorer.explain_pair(
+        prof.profile_line("廚人具雞黍"),
+        prof.profile_line("稚子摘楊梅"),
+        rerank_out={"s_syn": 0.769, "s_sem": 0.677},
+    )
+    assert STYLE_JIEDUI in exp_churen["styles"]
+    assert any(b["char_trad"] == "楊" and "羊" in b["note_trad"] for b in exp_churen["tri_layer"]["borrow_notes"])
+
+    exp_tingqian = scorer.explain_pair(
+        prof.profile_line("庭前花始放"),
+        prof.profile_line("閣下李先生"),
+        rerank_out={"s_syn": 0.289, "s_sem": 0.162},
+    )
+    assert exp_tingqian["styles"] == [STYLE_WUQING]
+    assert exp_tingqian["defects"] == []
+
+    exp_riddle = scorer.explain_pair(
+        prof.profile_line("樹已半枯休縱斧"),
+        prof.profile_line("果然一點不相干"),
+        rerank_out={"s_syn": 0.245, "s_sem": 0.167},
+    )
+    assert STYLE_WUQING not in exp_riddle["styles"]
+    assert STYLE_GONGDUI not in exp_riddle["styles"]
+    assert DEFECT_PIANKU in exp_riddle["defects"]
+
+    # Non-parallel origin couplet (`黃鶴一去不復返 / 白雲千載空悠悠`)
+    exp_hhl = scorer.explain_pair(
+        prof.profile_line("黃鶴一去不復返"),
+        prof.profile_line("白雲千載空悠悠"),
+        rerank_out={"s_syn": 0.780, "s_sem": 0.704},
+    )
+    assert exp_hhl["origin_is_parallel"] is False
+    assert DEFECT_TOPO_MISMATCH in exp_hhl["defects"]
+
+    # Ensure zero engineering tokens leak into `tri_layer` classical copy
+    for sample in (exp_dumu, exp_fengqing, exp_bieyi, exp_bacao, exp_majiao, exp_tingqian):
+        tl = sample["tri_layer"]
+        joined = tl["form_trad"] + tl["relation_trad"] + tl["reading_trad"]
+        for forbidden in ("UPOS", "T0", "T1", "T2", "T3", "p_anti", "s_syn", "bitmask"):
+            assert forbidden not in joined
+
+
 
