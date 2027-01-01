@@ -80,6 +80,38 @@ CREATE INDEX idx_line_variants_line_id ON line_variants(line_id);
 """
 
 
+@dataclass(frozen=True, slots=True)
+class CorpusErratum:
+    """Authoritative philological erratum correcting a known base-edition OCR error."""
+
+    dynasty: str
+    author: str
+    title: str
+    wrong_norm_line: str
+    canonical_line: str
+    source_note: str
+    diff_positions: tuple[int, ...]
+
+
+# Deterministic authoritative errata table (preserving `dedup_sha1` & contiguous `poem_id`/`line_id` invariant!)
+CORPUS_ERRATA: tuple[CorpusErratum, ...] = (
+    CorpusErratum(
+        dynasty="唐",
+        author="杜牧",
+        title="湖南正初招李郢秀才",
+        wrong_norm_line="一溪寒水淺深情",
+        canonical_line="一溪寒水淺深清",
+        source_note="全唐詩卷522校勘（底本訛作情）",
+        diff_positions=(6,),
+    ),
+)
+
+_ERRATA_BY_POEM: dict[tuple[str, str, str], tuple[CorpusErratum, ...]] = {}
+for _err in CORPUS_ERRATA:
+    _key = (_err.dynasty, _err.author, _err.title)
+    _ERRATA_BY_POEM[_key] = (*_ERRATA_BY_POEM.get(_key, ()), _err)
+
+
 @dataclass(slots=True)
 class CorpusBuildStats:
     """Summary metrics from building `corpus.sqlite`."""
@@ -164,6 +196,7 @@ def build_corpus_sqlite(
 
         poem_batch: list[tuple[int, str, str, str, str, str, str]] = []
         line_batch: list[tuple[int, int, int, int, int, int, str, str]] = []
+        errata_variants: list[tuple[int, str, str, str]] = []
 
         for dynasty, shards in (("唐", tang_shards), ("宋", song_shards)):
             for shard_path in shards:
@@ -185,7 +218,8 @@ def build_corpus_sqlite(
                     if seg is None:
                         continue
 
-                    # Deduplicate by (norm_author, canonical_body) (§3.1 Rule 4)
+                    # Deduplicate by (norm_author, canonical_body) (§3.1 Rule 4) BEFORE applying errata
+                    # so `dedup_sha1`, deduplication order, and all 2,576,960 `poem_id`/`line_id`s stay 100% invariant!
                     dedup_sha1 = hashlib.sha1(
                         f"{norm_author}\x00{seg.canonical_body}".encode("utf-8")
                     ).hexdigest()
@@ -193,6 +227,19 @@ def build_corpus_sqlite(
                         duplicate_poems_dropped += 1
                         continue
                     seen_sha1.add(dedup_sha1)
+
+                    poem_errata = _ERRATA_BY_POEM.get((dynasty, norm_author, norm_title), ())
+                    line_errata_map: dict[str, CorpusErratum] = {
+                        e.wrong_norm_line: e for e in poem_errata
+                    }
+                    poem_full_text = seg.full_text
+                    if line_errata_map and any(sl.norm_text in line_errata_map for sl in seg.lines):
+                        for sl in seg.lines:
+                            err = line_errata_map.get(sl.norm_text)
+                            if err is not None:
+                                poem_full_text = poem_full_text.replace(sl.norm_text, err.canonical_line)
+                                if sl.raw_text != sl.norm_text:
+                                    poem_full_text = poem_full_text.replace(sl.raw_text, err.canonical_line)
 
                     cur_poem_id = poem_id
                     poem_id += 1
@@ -203,7 +250,7 @@ def build_corpus_sqlite(
                             norm_author,
                             norm_title,
                             volume_tag,
-                            seg.full_text,
+                            poem_full_text,
                             dedup_sha1,
                         )
                     )
@@ -218,6 +265,21 @@ def build_corpus_sqlite(
                         else:
                             lines_7_char += 1
                         slot_to_lid[(sl.couplet_idx, sl.side)] = cur_lid
+                        err = line_errata_map.get(sl.norm_text)
+                        if err is not None:
+                            rec_raw = err.canonical_line
+                            rec_norm = err.canonical_line
+                            errata_variants.append(
+                                (
+                                    cur_lid,
+                                    err.source_note,
+                                    err.wrong_norm_line,
+                                    json.dumps(list(err.diff_positions), separators=(",", ":")),
+                                )
+                            )
+                        else:
+                            rec_raw = sl.raw_text
+                            rec_norm = sl.norm_text
                         line_batch.append(
                             (
                                 cur_lid,
@@ -226,8 +288,8 @@ def build_corpus_sqlite(
                                 sl.side,
                                 seg.total_lines,
                                 sl.length,
-                                sl.raw_text,
-                                sl.norm_text,
+                                rec_raw,
+                                rec_norm,
                             )
                         )
 
@@ -236,6 +298,8 @@ def build_corpus_sqlite(
                     if len(raw_clauses) >= 8:
                         clause_entries: list[tuple[int | None, str]] = []
                         for c_idx, c_txt in enumerate(raw_clauses):
+                            if line_errata_map and c_txt in line_errata_map:
+                                c_txt = line_errata_map[c_txt].canonical_line
                             if len(c_txt) in VALID_LENGTHS and (
                                 is_pure_cjk_hanzi(c_txt)
                                 or (
@@ -307,17 +371,18 @@ def build_corpus_sqlite(
                     for r in lvsui_records
                 ],
             )
+            all_variant_rows = [
+                (
+                    v.line_id,
+                    v.source,
+                    v.variant_text,
+                    v.diff_positions,
+                )
+                for v in variant_records
+            ] + errata_variants
             conn.executemany(
                 "INSERT INTO line_variants VALUES (?, ?, ?, ?)",
-                [
-                    (
-                        v.line_id,
-                        v.source,
-                        v.variant_text,
-                        v.diff_positions,
-                    )
-                    for v in variant_records
-                ],
+                all_variant_rows,
             )
             conn.executescript(INDEX_DDL)
 
@@ -356,6 +421,6 @@ def build_corpus_sqlite(
         lvsui_total=lvsui_total,
         lvsui_matched=lvsui_matched,
         lvsui_match_rate=round(match_rate, 6),
-        line_variants_inserted=len(variant_records),
+        line_variants_inserted=len(variant_records) + len(errata_variants),
         elapsed_sec=round(elapsed, 2),
     )
