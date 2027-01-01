@@ -1,15 +1,64 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import type { CharGridCell, ScriptMode } from '../types'
-import { formatGridCornerSeal, toneCharLabel, uiText } from '../utils/poetics'
+import type { CharGridCell, DefectDetail, ScriptMode } from '../types'
+import {
+  deriveRepeatConflictsFromGrid,
+  formatGridCornerSeal,
+  resolveUposMatchInfo,
+  toneCharLabel,
+  uiText,
+} from '../utils/poetics'
 
 const props = defineProps<{
   cells: CharGridCell[]
   script: ScriptMode
   candidateRole: 'up' | 'down' | 'pair'
+  defects?: string[]
+  defectDetails?: DefectDetail[]
+  cadenceBreaks?: number[]
 }>()
 
 const verseLen = computed(() => Math.max(props.cells.length, 5))
+
+const repeatInfo = computed(() =>
+  deriveRepeatConflictsFromGrid(props.cells, props.defects, props.defectDetails)
+)
+
+const cadenceBreakSet = computed(() => new Set(props.cadenceBreaks || []))
+
+function isRepeatConflict(cell: CharGridCell): boolean {
+  return Boolean(repeatInfo.value.cells.get(cell.pos)?.conflict)
+}
+
+function isUpRepeat(cell: CharGridCell): boolean {
+  return Boolean(repeatInfo.value.cells.get(cell.pos)?.upConflict)
+}
+
+function isDownRepeat(cell: CharGridCell): boolean {
+  return Boolean(repeatInfo.value.cells.get(cell.pos)?.downConflict)
+}
+
+function getRepeatTooltip(cell: CharGridCell): string | undefined {
+  const st = repeatInfo.value.cells.get(cell.pos)
+  if (!st || !st.conflict) return undefined
+  const tip = props.script === 'trad' ? st.tooltipTrad : st.tooltipSimp
+  return tip || undefined
+}
+
+function getUposCellClasses(cell: CharGridCell): Record<string, boolean> {
+  const info = resolveUposMatchInfo(cell, props.script)
+  if (info.level === 'broad') {
+    return { 'matched-broad': true }
+  }
+  if (info.level === 'exact' || cell.sem_match) {
+    return { matched: true, 'matched-exact': true }
+  }
+  return {}
+}
+
+function getUposCellTitle(cell: CharGridCell): string {
+  return resolveUposMatchInfo(cell, props.script).label
+}
 </script>
 
 <template>
@@ -28,7 +77,21 @@ const verseLen = computed(() => Math.max(props.cells.length, 5))
         v-for="cell in cells"
         :key="`ch-${cell.pos}`"
         class="hanzi-pair-cell"
+        :class="{
+          'repeat-conflict': isRepeatConflict(cell),
+          'cadence-break': cadenceBreakSet.has(cell.pos),
+        }"
+        :title="getRepeatTooltip(cell)"
+        :data-repeat-conflict="isRepeatConflict(cell) ? 'true' : undefined"
+        data-testid="grid-char-cell"
       >
+        <span
+          v-if="isRepeatConflict(cell)"
+          class="cell-repeat-seal"
+          aria-hidden="true"
+        >
+          {{ uiText('重', '重', script) }}
+        </span>
         <span
           v-if="cell.relation_tag && formatGridCornerSeal(cell.relation_tag, script)"
           class="cell-rel-corner"
@@ -39,14 +102,20 @@ const verseLen = computed(() => Math.max(props.cells.length, 5))
         </span>
         <span
           class="hanzi-up"
-          :class="{ 'is-query': candidateRole === 'down' }"
+          :class="{
+            'is-query': candidateRole === 'down',
+            'is-repeat-char': isUpRepeat(cell),
+          }"
         >
           {{ script === 'trad' ? cell.up_char_trad : cell.up_char_simp }}
         </span>
         <span class="hanzi-divider" aria-hidden="true"></span>
         <span
           class="hanzi-down"
-          :class="{ 'is-query': candidateRole === 'up' }"
+          :class="{
+            'is-query': candidateRole === 'up',
+            'is-repeat-char': isDownRepeat(cell),
+          }"
         >
           {{ script === 'trad' ? cell.down_char_trad : cell.down_char_simp }}
         </span>
@@ -63,7 +132,9 @@ const verseLen = computed(() => Math.max(props.cells.length, 5))
         v-for="cell in cells"
         :key="`sem-${cell.pos}`"
         class="upos-sem-cell"
-        :class="{ matched: cell.sem_match || cell.upos_match }"
+        :class="getUposCellClasses(cell)"
+        :title="getUposCellTitle(cell)"
+        data-testid="grid-upos-cell"
       >
         <span>{{ script === 'trad' ? cell.up_label_trad : cell.up_label_simp }}</span>
         <span>{{ script === 'trad' ? cell.down_label_trad : cell.down_label_simp }}</span>

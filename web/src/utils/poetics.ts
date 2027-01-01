@@ -1,12 +1,19 @@
 import type {
   CharGridCell,
+  DefectDetail,
   DynastyFilter,
   FeedbackReason,
+  ProfileEvent,
+  ProfileWord,
   RankedCandidate,
   ScoredCandidate,
   ScriptMode,
   SearchHistoryItem,
+  SelfPairInfo,
   TierId,
+  TriLayerBorrowNote,
+  TriLayerInfo,
+  UposMatchLevel,
   WeightsConfig,
 } from '../types'
 
@@ -342,11 +349,19 @@ export function formatLvsuiCategory(category: string, script: ScriptMode): strin
 
 const TAG_TO_TRAD: Record<string, string> = {
   工对: '工對',
+  工對: '工對',
   宽对: '寬對',
+  寬對: '寬對',
   借对: '借對',
+  借對: '借對',
   流水对: '流水對',
+  流水對: '流水對',
   反对: '反對',
+  反對: '反對',
   无情对: '無情對',
+  無情對: '無情對',
+  当句对: '當句對',
+  當句對: '當句對',
   全句合掌: '全句合掌',
   局部意重: '局部意重',
   疑似合掌: '疑似合掌',
@@ -377,6 +392,8 @@ const TAG_TO_SIMP: Record<string, string> = {
   反对: '反对',
   無情對: '无情对',
   无情对: '无情对',
+  當句對: '当句对',
+  当句对: '当句对',
   全句合掌: '全句合掌',
   局部意重: '局部意重',
   疑似合掌: '疑似合掌',
@@ -676,6 +693,13 @@ export function humanizeDiagnostic(raw: string, script: ScriptMode): string {
       script
     )
   }
+  if (s.includes('当句对') || s.includes('當句對') || s.includes('当句自对') || s.includes('當句自對')) {
+    return uiText(
+      '當句自對：句內詞組兩相對舉映照，上下聯各具自對而章法呼應。',
+      '当句自对：句内词组两相对举映照，上下联各具自对而章法呼应。',
+      script
+    )
+  }
 
   // Fallback basic Simplified -> Traditional replacements for any remaining diagnostic text
   if (script === 'trad') {
@@ -715,6 +739,724 @@ export function isFullHezhang(c: Pick<ScoredCandidate, 'defects' | 'defects_trad
 
 export function isSuspectDefect(tag: string): boolean {
   return tag === '疑似合掌'
+}
+
+/**
+ * Determine whether an origin-poem couplet is a genuine parallel couplet (`工對`/`寬對`)
+ * or a non-parallel prose/narrative couplet (e.g. `黃鶴一去不復返 / 白雲千載空悠悠`).
+ */
+export function isOriginCoupletParallel(
+  c: Pick<ScoredCandidate, 'origin_is_parallel' | 'styles' | 'styles_trad' | 'defects'>
+): boolean {
+  if (typeof c.origin_is_parallel === 'boolean') {
+    return c.origin_is_parallel
+  }
+  const allStyles = [...(c.styles || []), ...(c.styles_trad || [])]
+  const hasParallelStyle = allStyles.some(
+    (s) => s === '工对' || s === '工對' || s === '宽对' || s === '寬對'
+  )
+  const hardDefects = (c.defects || []).filter((d) => !isSuspectDefect(d))
+  return hasParallelStyle && hardDefects.length === 0
+}
+
+/**
+ * Canonical inter-line same-position particle exemption set (AGENTS.md Invariant #7).
+ */
+export const SAME_POS_EXEMPT_PARTICLES = new Set<string>(
+  Array.from('之其而於于乎者也哉焉矣')
+)
+
+export type RepeatDefectKind = 'same_pos_repeat' | 'cross_pos_repeat' | 'unmatched_topo'
+
+export function normalizeDefectCode(tag: string): RepeatDefectKind | string {
+  const s = (tag || '').trim()
+  if (s === '联间同位重字' || s === '聯間同位重字' || s === '同位重字') {
+    return 'same_pos_repeat'
+  }
+  if (
+    s === '联间异位重字' ||
+    s === '聯間異位重字' ||
+    s === '异位重字' ||
+    s === '異位重字'
+  ) {
+    return 'cross_pos_repeat'
+  }
+  if (s === '未应重字' || s === '未應重字') {
+    return 'unmatched_topo'
+  }
+  return formatPoeticTag(s, 'simp')
+}
+
+export interface GridRepeatCellState {
+  conflict: boolean
+  upConflict: boolean
+  downConflict: boolean
+  tooltipTrad: string
+  tooltipSimp: string
+}
+
+export interface DerivedRepeatInfo {
+  cells: Map<number, GridRepeatCellState>
+  badges: Partial<Record<RepeatDefectKind, { trad: string; simp: string }>>
+}
+
+/**
+ * Losslessly derive character-repeat badges & per-cell conflict states from `char_grid`
+ * and optional backend `defect_details`, guaranteeing exact positions even on cached payloads.
+ */
+export function deriveRepeatConflictsFromGrid(
+  cells: CharGridCell[],
+  defects?: string[],
+  defectDetails?: DefectDetail[]
+): DerivedRepeatInfo {
+  const cellMap = new Map<number, GridRepeatCellState>()
+  const badges: Partial<Record<RepeatDefectKind, { trad: string; simp: string }>> = {}
+  if (!cells || cells.length === 0) {
+    return { cells: cellMap, badges }
+  }
+
+  const defectKeys = new Set((defects || []).map((d) => normalizeDefectCode(d)))
+  const hasDefectsArg = Array.isArray(defects)
+
+  const upPositionsByChar = new Map<string, { simp: string; positions: number[] }>()
+  const dnPositionsByChar = new Map<string, { simp: string; positions: number[] }>()
+
+  for (const c of cells) {
+    if (c.up_char_trad) {
+      const entry = upPositionsByChar.get(c.up_char_trad) || {
+        simp: c.up_char_simp || c.up_char_trad,
+        positions: [],
+      }
+      entry.positions.push(c.pos)
+      upPositionsByChar.set(c.up_char_trad, entry)
+    }
+    if (c.down_char_trad) {
+      const entry = dnPositionsByChar.get(c.down_char_trad) || {
+        simp: c.down_char_simp || c.down_char_trad,
+        positions: [],
+      }
+      entry.positions.push(c.pos)
+      dnPositionsByChar.set(c.down_char_trad, entry)
+    }
+  }
+
+  // 1. Same-position non-exempt repeats
+  const samePosItems: Array<{ trad: string; simp: string; pos: number }> = []
+  for (const c of cells) {
+    if (
+      c.up_char_trad &&
+      c.up_char_trad === c.down_char_trad &&
+      !SAME_POS_EXEMPT_PARTICLES.has(c.up_char_trad) &&
+      c.relation_tag !== '虚字' &&
+      c.relation_tag !== '虛字'
+    ) {
+      samePosItems.push({
+        trad: c.up_char_trad,
+        simp: c.up_char_simp || c.up_char_trad,
+        pos: c.pos,
+      })
+    }
+  }
+  if (samePosItems.length > 0) {
+    badges.same_pos_repeat = {
+      trad: `同位重字：${samePosItems.map((x) => `${x.trad}（上${x.pos + 1}/下${x.pos + 1}）`).join('、')}`,
+      simp: `同位重字：${samePosItems.map((x) => `${x.simp}（上${x.pos + 1}/下${x.pos + 1}）`).join('、')}`,
+    }
+  }
+
+  // 2. Cross-position inter-line repeats
+  const crossItems: Array<{
+    trad: string
+    simp: string
+    upPos: number[]
+    dnPos: number[]
+  }> = []
+  for (const [chTrad, upEntry] of upPositionsByChar.entries()) {
+    const dnEntry = dnPositionsByChar.get(chTrad)
+    if (!dnEntry) continue
+    const hasCrossPair = upEntry.positions.some((u) =>
+      dnEntry.positions.some((d) => u !== d)
+    )
+    if (!hasCrossPair) continue
+    // Exclude symmetric intra-line loop characters only if both sides share identical loop positions
+    const sameLoopShape =
+      upEntry.positions.length > 1 &&
+      upEntry.positions.length === dnEntry.positions.length &&
+      upEntry.positions.every((p, idx) => p === dnEntry.positions[idx]) &&
+      upEntry.positions.every((p) => {
+        const cellAtP = cells.find((item) => item.pos === p)
+        return cellAtP?.relation_tag === '⟳'
+      })
+    if (sameLoopShape) continue
+    crossItems.push({
+      trad: chTrad,
+      simp: upEntry.simp,
+      upPos: upEntry.positions,
+      dnPos: dnEntry.positions,
+    })
+  }
+  if (crossItems.length > 0) {
+    badges.cross_pos_repeat = {
+      trad: `異位重字：${crossItems
+        .map(
+          (x) =>
+            `${x.trad}（上${x.upPos.map((p) => p + 1).join('·')}/下${x.dnPos.map((p) => p + 1).join('·')}）`
+        )
+        .join('、')}`,
+      simp: `异位重字：${crossItems
+        .map(
+          (x) =>
+            `${x.simp}（上${x.upPos.map((p) => p + 1).join('·')}/下${x.dnPos.map((p) => p + 1).join('·')}）`
+        )
+        .join('、')}`,
+    }
+  }
+
+  // 3. Unmatched intra-line repetition (`未應重字`)
+  const unmatchedItems: Array<{
+    trad: string
+    simp: string
+    side: 'up' | 'down'
+    positions: number[]
+  }> = []
+  for (const [chTrad, upEntry] of upPositionsByChar.entries()) {
+    if (upEntry.positions.length >= 2) {
+      const allMatchedTopo = upEntry.positions.every((p) => {
+        const cellAtP = cells.find((item) => item.pos === p)
+        return cellAtP?.relation_tag === '⟳'
+      })
+      if (!allMatchedTopo) {
+        unmatchedItems.push({
+          trad: chTrad,
+          simp: upEntry.simp,
+          side: 'up',
+          positions: upEntry.positions,
+        })
+      }
+    }
+  }
+  for (const [chTrad, dnEntry] of dnPositionsByChar.entries()) {
+    if (dnEntry.positions.length >= 2) {
+      const allMatchedTopo = dnEntry.positions.every((p) => {
+        const cellAtP = cells.find((item) => item.pos === p)
+        return cellAtP?.relation_tag === '⟳'
+      })
+      if (!allMatchedTopo) {
+        unmatchedItems.push({
+          trad: chTrad,
+          simp: dnEntry.simp,
+          side: 'down',
+          positions: dnEntry.positions,
+        })
+      }
+    }
+  }
+  if (unmatchedItems.length > 0) {
+    badges.unmatched_topo = {
+      trad: `未應重字：${unmatchedItems
+        .map(
+          (x) =>
+            `${x.trad}（${x.side === 'up' ? '上' : '下'}${x.positions.map((p) => p + 1).join('·')}）`
+        )
+        .join('、')}`,
+      simp: `未应重字：${unmatchedItems
+        .map(
+          (x) =>
+            `${x.simp}（${x.side === 'up' ? '上' : '下'}${x.positions.map((p) => p + 1).join('·')}）`
+        )
+        .join('、')}`,
+    }
+  }
+
+  // Mark per-cell conflict states (backend `defect_details` & `cell.repeat_conflict` take priority)
+  const markCell = (
+    pos: number,
+    side: 'up' | 'down' | 'both',
+    tipTrad: string,
+    tipSimp: string
+  ): void => {
+    const prev = cellMap.get(pos)
+    const upConflict = Boolean(prev?.upConflict || side === 'up' || side === 'both')
+    const downConflict = Boolean(prev?.downConflict || side === 'down' || side === 'both')
+    const mergedTrad =
+      prev && prev.tooltipTrad && !prev.tooltipTrad.includes(tipTrad)
+        ? `${prev.tooltipTrad}；${tipTrad}`
+        : tipTrad || prev?.tooltipTrad || ''
+    const mergedSimp =
+      prev && prev.tooltipSimp && !prev.tooltipSimp.includes(tipSimp)
+        ? `${prev.tooltipSimp}；${tipSimp}`
+        : tipSimp || prev?.tooltipSimp || ''
+    cellMap.set(pos, {
+      conflict: true,
+      upConflict,
+      downConflict,
+      tooltipTrad: mergedTrad,
+      tooltipSimp: mergedSimp,
+    })
+  }
+
+  if (defectDetails && defectDetails.length > 0) {
+    for (const d of defectDetails) {
+      const kind = normalizeDefectCode(d.code)
+      if (
+        kind !== 'same_pos_repeat' &&
+        kind !== 'cross_pos_repeat' &&
+        kind !== 'unmatched_topo' &&
+        (d.up_positions?.length ?? 0) === 0 &&
+        (d.down_positions?.length ?? 0) === 0
+      ) {
+        continue
+      }
+      for (const p of d.up_positions || []) {
+        markCell(p, 'up', d.badge_trad, d.badge_simp)
+      }
+      for (const p of d.down_positions || []) {
+        markCell(p, 'down', d.badge_trad, d.badge_simp)
+      }
+    }
+  } else {
+    if (!hasDefectsArg || defectKeys.has('same_pos_repeat')) {
+      for (const item of samePosItems) {
+        markCell(
+          item.pos,
+          'both',
+          `同位重字：上下聯第 ${item.pos + 1} 字皆作「${item.trad}」`,
+          `同位重字：上下联第 ${item.pos + 1} 字皆作“${item.simp}”`
+        )
+      }
+    }
+    if (!hasDefectsArg || defectKeys.has('cross_pos_repeat')) {
+      for (const item of crossItems) {
+        const tipTrad = `異位重字：「${item.trad}」重出於上${item.upPos.map((p) => p + 1).join('·')}／下${item.dnPos.map((p) => p + 1).join('·')}`
+        const tipSimp = `异位重字：“${item.simp}”重出于上${item.upPos.map((p) => p + 1).join('·')}／下${item.dnPos.map((p) => p + 1).join('·')}`
+        for (const p of item.upPos) markCell(p, 'up', tipTrad, tipSimp)
+        for (const p of item.dnPos) markCell(p, 'down', tipTrad, tipSimp)
+      }
+    }
+    if (defectKeys.has('unmatched_topo')) {
+      for (const item of unmatchedItems) {
+        const sideLabel = item.side === 'up' ? '上' : '下'
+        const tipTrad = `未應重字：${sideLabel}聯複字「${item.trad}」（第 ${item.positions.map((p) => p + 1).join('、')} 字）未獲對句呼應`
+        const tipSimp = `未应重字：${sideLabel}联复字“${item.simp}”（第 ${item.positions.map((p) => p + 1).join('、')} 字）未获对句呼应`
+        for (const p of item.positions) markCell(p, item.side, tipTrad, tipSimp)
+      }
+    }
+  }
+
+  for (const c of cells) {
+    if (c.repeat_conflict === true && !cellMap.has(c.pos)) {
+      markCell(
+        c.pos,
+        'both',
+        `重字避忌：第 ${c.pos + 1} 字「${c.up_char_trad}／${c.down_char_trad}」涉重字犯忌`,
+        `重字避忌：第 ${c.pos + 1} 字“${c.up_char_simp}／${c.down_char_simp}”涉重字犯忌`
+      )
+    } else if (c.repeat_conflict === false && cellMap.has(c.pos)) {
+      cellMap.delete(c.pos)
+    }
+  }
+
+  return { cells: cellMap, badges }
+}
+
+export function formatDefectBadge(
+  defectTag: string,
+  script: ScriptMode,
+  candidate?: Pick<ScoredCandidate, 'char_grid' | 'defects' | 'defect_details'> | null
+): string {
+  const normKey = normalizeDefectCode(defectTag)
+  if (candidate?.defect_details && candidate.defect_details.length > 0) {
+    const matched = candidate.defect_details.find(
+      (d) => d.code === defectTag || normalizeDefectCode(d.code) === normKey
+    )
+    if (matched) {
+      const label = script === 'trad' ? matched.badge_trad : matched.badge_simp
+      if (label && label.trim()) return label.trim()
+    }
+  }
+  if (
+    candidate?.char_grid &&
+    candidate.char_grid.length > 0 &&
+    (normKey === 'same_pos_repeat' ||
+      normKey === 'cross_pos_repeat' ||
+      normKey === 'unmatched_topo')
+  ) {
+    const derived = deriveRepeatConflictsFromGrid(
+      candidate.char_grid,
+      candidate.defects,
+      candidate.defect_details
+    )
+    const fb = derived.badges[normKey]
+    if (fb) {
+      return script === 'trad' ? fb.trad : fb.simp
+    }
+  }
+  return formatPoeticTag(defectTag, script)
+}
+
+/**
+ * 3-tier UPOS alignment display resolver (`exact` / `broad` / `mismatch`)
+ * with lossless client-side fallback when older payloads omit `upos_match_level`.
+ */
+export function resolveUposMatchInfo(
+  cell: CharGridCell,
+  script: ScriptMode
+): { level: UposMatchLevel; label: string } {
+  if (cell.upos_match_level) {
+    const explicit =
+      script === 'trad' ? cell.upos_match_label_trad : cell.upos_match_label_simp
+    if (explicit && explicit.trim()) {
+      return { level: cell.upos_match_level, label: explicit.trim() }
+    }
+    if (cell.upos_match_level === 'exact') {
+      return { level: 'exact', label: uiText('詞性相稱', '词性相称', script) }
+    }
+    if (cell.upos_match_level === 'mismatch') {
+      return { level: 'mismatch', label: '—' }
+    }
+  }
+
+  if (!cell.upos_match && cell.upos_match_level !== 'broad') {
+    return { level: 'mismatch', label: '—' }
+  }
+
+  const up = (cell.up_upos || '').toUpperCase()
+  const dn = (cell.down_upos || '').toUpperCase()
+  if ((up === 'VERB' && dn === 'ADJ') || (up === 'ADJ' && dn === 'VERB')) {
+    return { level: 'broad', label: uiText('謂詞通對', '谓词通对', script) }
+  }
+  if ((up === 'NOUN' && dn === 'PROPN') || (up === 'PROPN' && dn === 'NOUN')) {
+    return { level: 'broad', label: uiText('名物通對', '名物通对', script) }
+  }
+  const funcSet = new Set(['ADV', 'AUX', 'ADP', 'PART', 'CCONJ', 'SCONJ'])
+  if (funcSet.has(up) && funcSet.has(dn) && up !== dn) {
+    return { level: 'broad', label: uiText('虛詞通對', '虚词通对', script) }
+  }
+  if (cell.upos_match_level === 'broad') {
+    return { level: 'broad', label: uiText('寬品通對', '宽品通对', script) }
+  }
+  return { level: 'exact', label: uiText('詞性相稱', '词性相称', script) }
+}
+
+/**
+ * Parse rhythm/segment strings (e.g. `"2-2-3"`) into 0-based character indices
+ * after which a poetic cadence boundary occurs (e.g. `[1, 3]`).
+ */
+export function parseCadenceBreaks(
+  rhythmStr?: string,
+  segments?: string[]
+): number[] {
+  const primary =
+    (segments && segments.length > 0 ? segments[0] : '') || rhythmStr || ''
+  const parts = primary
+    .split('-')
+    .map((s) => Number.parseInt(s.trim(), 10))
+    .filter((n) => Number.isFinite(n) && n > 0)
+  if (parts.length < 2) return []
+  const breaks: number[] = []
+  let acc = 0
+  for (let i = 0; i < parts.length - 1; i++) {
+    acc += parts[i]
+    breaks.push(acc - 1)
+  }
+  return breaks
+}
+
+export function formatCadenceBadge(
+  profile: Pick<ProfileEvent, 'rhythm_str' | 'segments'>,
+  script: ScriptMode
+): { label: string; title: string } | null {
+  const segs = (profile.segments || []).filter(Boolean)
+  const primary = segs[0] || profile.rhythm_str || ''
+  if (!primary) return null
+  const label = `${uiText('意節', '意节', script)} ${primary}`
+  const sub = segs.length > 1 && segs[1] !== primary ? segs.slice(1).join(' / ') : ''
+  const title = sub
+    ? uiText(`自然意節 ${primary}（細拍 ${sub}）`, `自然意节 ${primary}（细拍 ${sub}）`, script)
+    : uiText(`詩句自然意節拍式：${primary}`, `诗句自然意节拍式：${primary}`, script)
+  return { label, title }
+}
+
+const PHRASE_STRUCTURE_LABELS = new Set([
+  '偏正',
+  '主謂',
+  '主谓',
+  '動賓',
+  '动宾',
+  '並列',
+  '并列',
+  '動補',
+  '动补',
+  '數名',
+  '数名',
+  '介賓',
+  '介宾',
+  '領字',
+  '领字',
+])
+
+export function formatWordCapsule(
+  word: ProfileWord,
+  script: ScriptMode
+): { text: string; tag: string } {
+  const text = (script === 'trad' ? word.text_trad : word.text_simp) || word.text_trad
+  const struct = (
+    (script === 'trad' ? word.structure_trad : word.structure_simp) || ''
+  ).trim()
+  const posShort = compactPosLabel(
+    script === 'trad' ? word.upos_label_trad : word.upos_label_simp
+  )
+  const spanLen =
+    Array.isArray(word.span) && word.span.length === 2
+      ? word.span[1] - word.span[0]
+      : Array.from(text).length
+
+  if (spanLen <= 1) {
+    if (struct === '領字' || struct === '领字') {
+      return { text, tag: struct }
+    }
+    return { text, tag: posShort }
+  }
+  if (PHRASE_STRUCTURE_LABELS.has(struct)) {
+    return { text, tag: struct }
+  }
+  return { text, tag: posShort }
+}
+
+export function formatSelfPairBadge(
+  selfPair: SelfPairInfo | undefined,
+  script: ScriptMode
+): string | null {
+  if (!selfPair || !selfPair.active) return null
+  const raw = (
+    (script === 'trad' ? selfPair.label_trad : selfPair.label_simp) || ''
+  ).trim()
+  if (raw) {
+    if (raw.includes('自對') || raw.includes('自对') || raw.includes('當句') || raw.includes('当句')) {
+      return raw
+    }
+    return `${uiText('當句自對', '当句自对', script)}·${raw}`
+  }
+  if (selfPair.kind === 'antonym') {
+    return uiText('當句自對（反義）', '当句自对（反义）', script)
+  }
+  return uiText('當句自對', '当句自对', script)
+}
+
+const VARIANT_SOURCE_TRAD_TO_SIMP: Record<string, string> = {
+  詩: '诗',
+  詞: '词',
+  庫: '库',
+  書: '书',
+  訛: '讹',
+  誤: '误',
+  記: '记',
+  註: '注',
+  證: '证',
+  據: '据',
+  傳: '传',
+  錄: '录',
+  編: '编',
+  輯: '辑',
+  續: '续',
+  補: '补',
+  遺: '遗',
+  闕: '阙',
+  殘: '残',
+  頁: '页',
+  條: '条',
+  則: '则',
+  號: '号',
+  類: '类',
+  體: '体',
+  異: '异',
+  對: '对',
+  參: '参',
+  舊: '旧',
+  鈔: '钞',
+  叢: '丛',
+  閣: '阁',
+  館: '馆',
+  樓: '楼',
+  齋: '斋',
+  軒: '轩',
+  華: '华',
+  點: '点',
+  標: '标',
+  識: '识',
+  訂: '订',
+  審: '审',
+  駁: '驳',
+  脫: '脱',
+  奪: '夺',
+  萬: '万',
+  歷: '历',
+  曆: '历',
+  錢: '钱',
+  箋: '笺',
+  選: '选',
+}
+
+export function formatVariantSourceLabel(src: string, script: ScriptMode): string {
+  const s = (src || '').trim()
+  if (!s || /siku|wikisource|lvsui/i.test(s)) {
+    return uiText('四庫全書本《瀛奎律髓》', '四库全书本《瀛奎律髓》', script)
+  }
+  if (script === 'trad') return s
+  return Array.from(s)
+    .map((ch) => VARIANT_SOURCE_TRAD_TO_SIMP[ch] ?? ch)
+    .join('')
+}
+
+const LEADING_BORROW_PREFIX_RE =
+  /^(?:上聯|下聯|上联|下联)\s*(?:第\s*\d+(?:\s*[–\-~至到、]\s*\d+)?\s*字)?\s*[「『“"'][^」』”"']+[」』”"']\s*[：:]\s*/u
+
+export function resolveBorrowDisplayPos(
+  note: TriLayerBorrowNote,
+  candidate: Pick<ScoredCandidate, 'up_text_trad' | 'down_text_trad'>
+): number {
+  const line = note.side === 'up' ? candidate.up_text_trad : candidate.down_text_trad
+  const chars = Array.from(line || '')
+  if (note.pos >= 0 && note.pos < chars.length && chars[note.pos] === note.char_trad) {
+    return note.pos + 1
+  }
+  if (note.pos >= 1 && note.pos <= chars.length && chars[note.pos - 1] === note.char_trad) {
+    return note.pos
+  }
+  return note.pos + 1
+}
+
+export function formatBorrowNoteEntry(
+  note: TriLayerBorrowNote,
+  candidate: Pick<ScoredCandidate, 'up_text_trad' | 'down_text_trad'>,
+  script: ScriptMode
+): { prefix: string; body: string } {
+  const line = note.side === 'up' ? candidate.up_text_trad : candidate.down_text_trad
+  const lineChars = Array.from(line || '')
+  const termTrad = (note.char_trad || '').trim()
+  const termChars = Array.from(termTrad)
+  const termLen = Math.max(1, termChars.length)
+
+  let start0 = Math.max(0, note.pos)
+  if (
+    termTrad &&
+    note.pos >= 0 &&
+    note.pos + termLen <= lineChars.length &&
+    lineChars.slice(note.pos, note.pos + termLen).join('') === termTrad
+  ) {
+    start0 = note.pos
+  } else if (
+    termTrad &&
+    note.pos >= 1 &&
+    note.pos - 1 + termLen <= lineChars.length &&
+    lineChars.slice(note.pos - 1, note.pos - 1 + termLen).join('') === termTrad
+  ) {
+    start0 = note.pos - 1
+  } else if (termTrad) {
+    const foundAt = (line || '').indexOf(termTrad)
+    if (foundAt >= 0) {
+      start0 = Array.from((line || '').slice(0, foundAt)).length
+    }
+  }
+
+  const posLabel =
+    termLen > 1 ? `第${start0 + 1}–${start0 + termLen}字` : `第${start0 + 1}字`
+  const sideLabel =
+    note.side === 'up'
+      ? uiText('上聯', '上联', script)
+      : uiText('下聯', '下联', script)
+  const termDisplay =
+    script === 'trad' ? note.char_trad : note.char_simp || note.char_trad
+  const prefix = `${sideLabel}${posLabel}「${termDisplay}」：`
+
+  const rawBody = (
+    (script === 'trad' ? note.note_trad : note.note_simp) ||
+    note.note_trad ||
+    ''
+  ).trim()
+  const body = rawBody.replace(LEADING_BORROW_PREFIX_RE, '').trim()
+
+  return { prefix, body }
+}
+
+/**
+ * Resolve `tri_layer` poetics commentary (形式對齊 · 句間意脈 · 字義取讀),
+ * seamlessly falling back to structured derivation if omitted on older payloads.
+ */
+export function resolveTriLayerInfo(
+  c: ScoredCandidate
+): TriLayerInfo {
+  if (
+    c.tri_layer &&
+    (c.tri_layer.form_trad || c.tri_layer.relation_trad || c.tri_layer.reading_trad)
+  ) {
+    return {
+      form_trad: c.tri_layer.form_trad || '',
+      form_simp: c.tri_layer.form_simp || c.tri_layer.form_trad || '',
+      relation_trad: c.tri_layer.relation_trad || '',
+      relation_simp: c.tri_layer.relation_simp || c.tri_layer.relation_trad || '',
+      reading_trad: c.tri_layer.reading_trad || '',
+      reading_simp: c.tri_layer.reading_simp || c.tri_layer.reading_trad || '',
+      borrow_notes: Array.isArray(c.tri_layer.borrow_notes) ? c.tri_layer.borrow_notes : [],
+    }
+  }
+
+  const cells = c.char_grid || []
+  const meter = cells.length === 5 ? '五言' : cells.length === 7 ? '七言' : `${cells.length}言`
+  let exactCnt = 0
+  let broadCnt = 0
+  for (const cell of cells) {
+    const info = resolveUposMatchInfo(cell, 'trad')
+    if (info.level === 'exact') exactCnt++
+    else if (info.level === 'broad') broadCnt++
+  }
+  const tierTrad = formatTierLabel(c.tier, 'trad')
+  const tierSimp = formatTierLabel(c.tier, 'simp')
+  const broadPhraseTrad = broadCnt > 0 ? `、跨品通對 ${broadCnt} 字` : ''
+  const broadPhraseSimp = broadCnt > 0 ? `、跨品通对 ${broadCnt} 字` : ''
+
+  const formTrad = `${meter}${tierTrad}格，逐位詞性嚴對 ${exactCnt} 字${broadPhraseTrad}。`
+  const formSimp = `${meter}${tierSimp}格，逐位词性严对 ${exactCnt} 字${broadPhraseSimp}。`
+
+  const stylesSet = new Set([...(c.styles || []), ...(c.styles_trad || [])])
+  let relationTrad = '上下聯意象平列相偶，事類呼應自然。'
+  let relationSimp = '上下联意象平列相偶，事类呼应自然。'
+  if (stylesSet.has('无情对') || stylesSet.has('無情對')) {
+    relationTrad = '逐字字面工整成偶，而整句語意迥別，呈無情巧對之趣。'
+    relationSimp = '逐字字面工整成偶，而整句语意迥别，呈无情巧对之趣。'
+  } else if (stylesSet.has('反对') || stylesSet.has('反對')) {
+    relationTrad = '上下聯一正一反逆挽相成，意脈對比鮮明。'
+    relationSimp = '上下联一正一反逆挽相成，意脉对比鲜明。'
+  } else if (stylesSet.has('流水对') || stylesSet.has('流水對')) {
+    relationTrad = '上下聯語意順承遞進，如水行川，一氣貫注。'
+    relationSimp = '上下联语意顺承递进，如水行川，一气贯注。'
+  } else if (stylesSet.has('当句对') || stylesSet.has('當句對')) {
+    relationTrad = '兩聯各自句內對舉，復於聯間彼此映照。'
+    relationSimp = '两联各自句内对举，复于联间彼此映照。'
+  } else if (isFullHezhang(c)) {
+    relationTrad = '上下聯命題與實詞同義複沓，犯全句合掌之忌。'
+    relationSimp = '上下联命题与实词同义复沓，犯全句合掌之忌。'
+  }
+
+  let readingTrad = '各字皆依原句本義直讀取偶，無須假借別解。'
+  let readingSimp = '各字皆依原句本义直读取偶，无须假借别解。'
+  if (stylesSet.has('借对') || stylesSet.has('借對')) {
+    readingTrad = '句中兼採本境語義與借義／諧音雙關支成對，一字雙讀而巧合門類。'
+    readingSimp = '句中兼采本境语义与借义／谐音双关支成对，一字双读而巧合门类。'
+  } else if (stylesSet.has('无情对') || stylesSet.has('無情對')) {
+    readingTrad = '單字離析取本義相偶，連綴成句則各從本語境別解。'
+    readingSimp = '单字离析取本义相偶，连缀成句则各从本语境别解。'
+  }
+
+  return {
+    form_trad: formTrad,
+    form_simp: formSimp,
+    relation_trad: relationTrad,
+    relation_simp: relationSimp,
+    reading_trad: readingTrad,
+    reading_simp: readingSimp,
+    borrow_notes: [],
+  }
 }
 
 export function normalizeDynastyLabel(dynasty: string, script: ScriptMode): string {

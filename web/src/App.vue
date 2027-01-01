@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import BasketPanel from './components/BasketPanel.vue'
 import CandidateCard from './components/CandidateCard.vue'
 import FreeEvaluatorPanel from './components/FreeEvaluatorPanel.vue'
@@ -37,15 +37,20 @@ import {
   describeAlphaSlider,
   describeDefectSlider,
   describeToneSlider,
+  formatCadenceBadge,
   formatMeterAndRhythm,
   formatPoeticTag,
   formatScorePoints,
+  formatSelfPairBadge,
   formatTierLabel,
   formatTierTitle,
+  formatWordCapsule,
   isFullHezhang,
+  isOriginCoupletParallel,
   loadSearchHistoryFromStorage,
   matchesDynastyFilter,
   normalizeDynastyLabel,
+  parseCadenceBreaks,
   rerankCandidatesInMemory,
   saveSearchHistoryToStorage,
   SEARCH_PRESETS,
@@ -135,6 +140,37 @@ const foldFullHezhang = ref(true)
 const dynastyFilter = ref<DynastyFilter>('all')
 const tierFilter = ref<'all' | TierId>('all')
 const showAll100 = ref(false)
+const endorsedOnly = ref(false)
+let endorsedJumpCursor = 0
+
+interface FeedbackUndoToast {
+  lineId: number
+  textTrad: string
+  textSimp: string
+  appliedVerdict: FeedbackVerdict
+  restoreVerdict: FeedbackVerdict
+  restoreReason?: FeedbackReason
+}
+
+const feedbackToast = ref<FeedbackUndoToast | null>(null)
+let toastTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearFeedbackToast(): void {
+  if (toastTimer !== null) {
+    clearTimeout(toastTimer)
+    toastTimer = null
+  }
+  feedbackToast.value = null
+}
+
+function showFeedbackToast(toast: FeedbackUndoToast): void {
+  clearFeedbackToast()
+  feedbackToast.value = toast
+  toastTimer = setTimeout(() => {
+    toastTimer = null
+    feedbackToast.value = null
+  }, 9000)
+}
 
 // Selection & Right Workbench
 const selectedLineId = ref<number | null>(null)
@@ -229,9 +265,12 @@ async function executeSearch(
   searchError.value = null
   searching.value = true
   streamStage.value = 'profile'
-  showAll100.value = false
   if (!options.preserveScroll) {
     queryEpoch += 1
+    showAll100.value = false
+    endorsedOnly.value = false
+    endorsedJumpCursor = 0
+    clearFeedbackToast()
     rawCandidates.value = []
     originCouplets.value = []
     topoSummary.value = null
@@ -320,8 +359,11 @@ function handleQueryInput(raw: string): void {
   lastExecutedKey = ''
   flipRole.value = false
   strictTopoOnly.value = false
+  endorsedOnly.value = false
+  endorsedJumpCursor = 0
   showDismissedList.value = false
   feedbackSummary.value = null
+  clearFeedbackToast()
 
   if (activeSearchAbort) {
     activeSearchAbort.abort()
@@ -362,8 +404,11 @@ function applySearchPreset(verse: string): void {
   queryInput.value = verse
   flipRole.value = false
   strictTopoOnly.value = false
+  endorsedOnly.value = false
+  endorsedJumpCursor = 0
   showDismissedList.value = false
   feedbackSummary.value = null
+  clearFeedbackToast()
   void executeSearch(verse, false, { strictTopo: false })
 }
 
@@ -393,12 +438,25 @@ async function handleToggleStrictTopo(): Promise<void> {
 async function handleCardFeedback(
   cand: RankedCandidate,
   verdict: FeedbackVerdict,
-  reason?: FeedbackReason
+  reason?: FeedbackReason,
+  fromUndo = false
 ): Promise<void> {
   const q = profileData.value?.norm_text || inputValidation.value.cleaned
   if (!q || feedbackPending.value) return
   const reqEpoch = queryEpoch
   const reqRole = flipRole.value
+
+  const container = feedScrollRef.value
+  const anchorEl =
+    container?.querySelector<HTMLElement>(`[data-line-id="${cand.line_id}"]`) ?? null
+  const anchorViewportTop = anchorEl ? anchorEl.getBoundingClientRect().top : null
+  const prevVerdict: FeedbackVerdict =
+    cand.feedback_verdict === 'up'
+      ? 'up'
+      : cand.feedback_verdict === 'down'
+        ? 'down'
+        : 'clear'
+
   feedbackPending.value = true
   try {
     const res = await submitFeedback({
@@ -413,11 +471,51 @@ async function handleCardFeedback(
     feedbackSummary.value = res.feedback_summary
     if (verdict === 'down' && reason === 'topo_mismatch') {
       strictTopoOnly.value = true
+    } else if (verdict === 'clear') {
+      strictTopoOnly.value = Boolean(res.feedback_summary?.strict_topo)
     }
     await executeSearch(q, reqRole, {
       preserveScroll: true,
       strictTopo: strictTopoOnly.value,
     })
+    if (reqEpoch !== queryEpoch || flipRole.value !== reqRole) return
+
+    if (verdict !== 'down') {
+      const nextIdx = filteredPartition.value.main.findIndex(
+        (item) => item.line_id === cand.line_id
+      )
+      if (nextIdx >= 30 && !showAll100.value) {
+        showAll100.value = true
+      }
+    }
+
+    await nextTick()
+
+    if (anchorViewportTop !== null && feedScrollRef.value && verdict !== 'down') {
+      const updatedEl = feedScrollRef.value.querySelector<HTMLElement>(
+        `[data-line-id="${cand.line_id}"]`
+      )
+      if (updatedEl) {
+        const nextTop = updatedEl.getBoundingClientRect().top
+        const delta = nextTop - anchorViewportTop
+        if (Math.abs(delta) > 1) {
+          feedScrollRef.value.scrollTop += delta
+        }
+      }
+    }
+
+    if (fromUndo) {
+      clearFeedbackToast()
+    } else {
+      showFeedbackToast({
+        lineId: cand.line_id,
+        textTrad: cand.text_trad,
+        textSimp: cand.text_simp || cand.text_trad,
+        appliedVerdict: verdict,
+        restoreVerdict: prevVerdict,
+        restoreReason: prevVerdict === 'up' ? 'good_match' : undefined,
+      })
+    }
   } catch (err) {
     if (reqEpoch === queryEpoch) {
       searchError.value =
@@ -426,6 +524,24 @@ async function handleCardFeedback(
   } finally {
     feedbackPending.value = false
   }
+}
+
+async function handleUndoFeedbackToast(): Promise<void> {
+  const toast = feedbackToast.value
+  if (!toast || feedbackPending.value) return
+  const existing = allRankedCandidates.value.find((c) => c.line_id === toast.lineId)
+  if (existing) {
+    await handleCardFeedback(
+      existing,
+      toast.restoreVerdict,
+      toast.restoreReason,
+      true
+    )
+    return
+  }
+  // Dismissed candidate is no longer in `allRankedCandidates` -> restore via `handleUndoDismissedItem`
+  clearFeedbackToast()
+  await handleUndoDismissedItem(toast.lineId, toast.textTrad)
 }
 
 async function handleUndoDismissedItem(lineId: number, textTrad: string): Promise<void> {
@@ -470,7 +586,9 @@ async function handleResetAllFeedback(): Promise<void> {
     if (reqEpoch !== queryEpoch || flipRole.value !== reqRole) return
     feedbackSummary.value = res.feedback_summary
     strictTopoOnly.value = false
+    endorsedOnly.value = false
     showDismissedList.value = false
+    clearFeedbackToast()
     await executeSearch(q, reqRole, { preserveScroll: true, strictTopo: false })
   } catch (err) {
     if (reqEpoch === queryEpoch) {
@@ -496,12 +614,62 @@ const allRankedCandidates = computed<RankedCandidate[]>(() => {
   return rerankCandidatesInMemory(list, alpha.value, wt.value, wd.value, wb.value)
 })
 
+const endorsedCandidates = computed<RankedCandidate[]>(() =>
+  allRankedCandidates.value.filter((c) => c.feedback_verdict === 'up')
+)
+
+const endorsedCount = computed(() => endorsedCandidates.value.length)
+
+watch(endorsedCount, (cnt) => {
+  if (cnt === 0 && endorsedOnly.value) {
+    endorsedOnly.value = false
+  }
+})
+
+function toggleEndorsedOnly(): void {
+  endorsedOnly.value = !endorsedOnly.value
+  resetFeedScroll()
+}
+
+async function jumpToEndorsedCandidate(): Promise<void> {
+  const list = endorsedCandidates.value
+  if (list.length === 0) return
+  const target = list[endorsedJumpCursor % list.length]
+  endorsedJumpCursor = (endorsedJumpCursor + 1) % list.length
+
+  const idxInMain = filteredPartition.value.main.findIndex(
+    (c) => c.line_id === target.line_id
+  )
+  if (idxInMain < 0) {
+    endorsedOnly.value = true
+  } else if (idxInMain >= 30 && !showAll100.value) {
+    showAll100.value = true
+  }
+  selectedLineId.value = target.line_id
+  await nextTick()
+  const container = feedScrollRef.value
+  const cardEl = container?.querySelector<HTMLElement>(
+    `[data-line-id="${target.line_id}"]`
+  )
+  if (container && cardEl) {
+    const containerRect = container.getBoundingClientRect()
+    const cardRect = cardEl.getBoundingClientRect()
+    container.scrollTop += cardRect.top - containerRect.top - 56
+  }
+}
+
 const filteredPartition = computed(() => {
   const main: RankedCandidate[] = []
   const foldedHezhang: RankedCandidate[] = []
   let hiddenSamePoemCount = 0
 
   for (const c of allRankedCandidates.value) {
+    if (endorsedOnly.value) {
+      if (c.feedback_verdict === 'up') {
+        main.push(c)
+      }
+      continue
+    }
     if (crossPoemOnly.value && c.is_same_poem) {
       hiddenSamePoemCount++
       continue
@@ -528,7 +696,7 @@ const filteredPartition = computed(() => {
 
 const visibleCandidates = computed<RankedCandidate[]>(() => {
   const list = filteredPartition.value.main
-  return showAll100.value ? list : list.slice(0, 30)
+  return showAll100.value || endorsedOnly.value ? list : list.slice(0, 30)
 })
 
 watch(
@@ -553,6 +721,59 @@ const allRankedOriginCouplets = computed<RankedCandidate[]>(() => {
   const list = originCouplets.value
   if (list.length === 0) return []
   return rerankCandidatesInMemory(list, alpha.value, wt.value, wd.value, wb.value)
+})
+
+const primaryOriginCouplet = computed<RankedCandidate | null>(
+  () => allRankedOriginCouplets.value[0] || null
+)
+
+const isPrimaryOriginParallel = computed<boolean>(() =>
+  primaryOriginCouplet.value ? isOriginCoupletParallel(primaryOriginCouplet.value) : true
+)
+
+const profileCadenceBreaksSet = computed<Set<number>>(
+  () =>
+    new Set(
+      profileData.value
+        ? parseCadenceBreaks(profileData.value.rhythm_str, profileData.value.segments)
+        : []
+    )
+)
+
+const profileSelfPairPosSet = computed<Set<number>>(
+  () =>
+    new Set(
+      profileData.value?.self_pair?.active
+        ? profileData.value.self_pair.positions || []
+        : []
+    )
+)
+
+const profileCadenceBadge = computed(() =>
+  profileData.value ? formatCadenceBadge(profileData.value, script.value) : null
+)
+
+const profileSelfPairLabel = computed(() =>
+  profileData.value ? formatSelfPairBadge(profileData.value.self_pair, script.value) : null
+)
+
+const profileWordCapsules = computed(() =>
+  profileData.value?.words
+    ? profileData.value.words.map((w) => formatWordCapsule(w, script.value))
+    : []
+)
+
+const feedbackToastMessage = computed(() => {
+  const t = feedbackToast.value
+  if (!t) return ''
+  const verse = script.value === 'trad' ? t.textTrad : t.textSimp
+  if (t.appliedVerdict === 'up') {
+    return uiText(`已標「${verse}」為佳對標尺`, `已标“${verse}”为佳对标尺`, script.value)
+  }
+  if (t.appliedVerdict === 'down') {
+    return uiText(`已隱去失對「${verse}」並重尋`, `已隐去失对“${verse}”并重寻`, script.value)
+  }
+  return uiText(`已取消「${verse}」之佳對標記`, `已取消“${verse}”之佳对标记`, script.value)
 })
 
 const selectedCandidate = computed<RankedCandidate | null>(() => {
@@ -631,6 +852,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   cancelPendingSearch()
+  clearFeedbackToast()
 })
 </script>
 
@@ -946,6 +1168,27 @@ onBeforeUnmount(() => {
           </div>
 
           <div
+            v-if="profileCadenceBadge || profileSelfPairLabel"
+            class="profile-cadence-row"
+          >
+            <span
+              v-if="profileCadenceBadge"
+              class="cadence-pill"
+              :title="profileCadenceBadge.title"
+              data-testid="profile-cadence-pill"
+            >
+              {{ profileCadenceBadge.label }}
+            </span>
+            <span
+              v-if="profileSelfPairLabel"
+              class="self-pair-badge"
+              data-testid="profile-self-pair-badge"
+            >
+              {{ profileSelfPairLabel }}
+            </span>
+          </div>
+
+          <div
             class="profile-mini-chars"
             :style="{ '--q-len': String(profileData.chars.length || 7) }"
           >
@@ -953,6 +1196,10 @@ onBeforeUnmount(() => {
               v-for="ch in profileData.chars"
               :key="`pchar-${ch.index}`"
               class="profile-mini-cell"
+              :class="{
+                'cadence-break': profileCadenceBreaksSet.has(ch.index),
+                'is-self-pair': profileSelfPairPosSet.has(ch.index),
+              }"
               :title="`${script === 'trad' ? ch.char_trad : ch.char_simp}：${toneCharLabel(ch.tone, ch.tone_symbol)}聲 · ${script === 'trad' ? ch.upos_label_trad : ch.upos_label_simp}`"
             >
               <div class="profile-mini-hanzi">
@@ -964,6 +1211,21 @@ onBeforeUnmount(() => {
                 }}
               </div>
             </div>
+          </div>
+
+          <!-- Word & Phrase Structure Capsules (e.g. 使君（名）· 家世（名）· 舊湖海（偏正）) -->
+          <div
+            v-if="profileWordCapsules.length > 0"
+            class="word-capsule-bar"
+            data-testid="profile-words-bar"
+          >
+            <template v-for="(cap, cIdx) in profileWordCapsules" :key="`pw-${cIdx}`">
+              <span v-if="cIdx > 0" class="word-capsule-sep" aria-hidden="true">·</span>
+              <span class="word-capsule" data-testid="profile-word-capsule">
+                <span class="word-capsule-hanzi">{{ cap.text }}</span>
+                <span class="word-capsule-tag">（{{ cap.tag }}）</span>
+              </span>
+            </template>
           </div>
 
           <div
@@ -1192,14 +1454,47 @@ onBeforeUnmount(() => {
           </div>
 
           <div
-            v-if="filteredPartition.main.length > 0"
-            style="font-size: 0.78rem; color: var(--text-secondary); flex-shrink: 0"
+            style="display: flex; align-items: center; gap: 6px; flex-shrink: 0"
           >
-            {{
-              visibleCandidates.length < filteredPartition.main.length
-                ? uiText(`展示前 ${visibleCandidates.length} 副`, `展示前 ${visibleCandidates.length} 副`, script)
-                : uiText(`已展示全部 ${visibleCandidates.length} 副`, `已展示全部 ${visibleCandidates.length} 副`, script)
-            }}
+            <button
+              v-if="endorsedCount > 0 || endorsedOnly"
+              type="button"
+              class="endorsed-filter-pill"
+              :class="{ active: endorsedOnly }"
+              :aria-pressed="endorsedOnly"
+              data-testid="toggle-endorsed-only-btn"
+              @click="toggleEndorsedOnly"
+            >
+              {{
+                uiText(
+                  `★ 只看已標佳對 (${endorsedCount})`,
+                  `★ 只看已标佳对 (${endorsedCount})`,
+                  script
+                )
+              }}
+            </button>
+            <button
+              v-if="!endorsedOnly && endorsedCount > 0"
+              type="button"
+              class="fb-btn"
+              :title="uiText('定位至已標記之佳對（即使排在第 30 名之後亦可直達）', '定位至已标记之佳对（即使排在第 30 名之后亦可直达）', script)"
+              data-testid="jump-to-endorsed-btn"
+              @click="jumpToEndorsedCandidate"
+            >
+              {{ uiText('定位至已標佳對', '定位至已标佳对', script) }}
+            </button>
+            <span
+              v-if="filteredPartition.main.length > 0"
+              style="font-size: 0.78rem; color: var(--text-secondary)"
+            >
+              {{
+                endorsedOnly
+                  ? uiText(`已篩出佳對 ${visibleCandidates.length} 副`, `已筛出佳对 ${visibleCandidates.length} 副`, script)
+                  : visibleCandidates.length < filteredPartition.main.length
+                    ? uiText(`展示前 ${visibleCandidates.length} 副`, `展示前 ${visibleCandidates.length} 副`, script)
+                    : uiText(`已展示全部 ${visibleCandidates.length} 副`, `已展示全部 ${visibleCandidates.length} 副`, script)
+              }}
+            </span>
           </div>
         </div>
 
@@ -1215,37 +1510,57 @@ onBeforeUnmount(() => {
 
         <!-- Canonical Origin Poem Couplet Reference Card (Always visible even when Cross-Poem filter is ON!) -->
         <div
-          v-if="streamStage === 'rerank' && allRankedOriginCouplets.length > 0"
+          v-if="streamStage === 'rerank' && primaryOriginCouplet"
           class="origin-reference-card"
+          :class="{ 'is-non-parallel': !isPrimaryOriginParallel }"
+          :data-origin-parallel="isPrimaryOriginParallel ? 'true' : 'false'"
           data-testid="origin-couplet-card"
         >
           <div class="origin-ref-header">
             <span>
-              <strong>{{ uiText('原詩本聯參照', '原诗本联参照', script) }}</strong>
-              · [{{ normalizeDynastyLabel(allRankedOriginCouplets[0].dynasty, script) }}]
+              <strong>
+                {{
+                  isPrimaryOriginParallel
+                    ? uiText('原詩本聯參照', '原诗本联参照', script)
+                    : uiText(
+                        '原詩本聯（散行非對仗 · 僅供出處參照）',
+                        '原诗本联（散行非对仗 · 仅供出处参照）',
+                        script
+                      )
+                }}
+              </strong>
+              · [{{ normalizeDynastyLabel(primaryOriginCouplet.dynasty, script) }}]
               {{
                 script === 'trad'
-                  ? allRankedOriginCouplets[0].author
-                  : allRankedOriginCouplets[0].author_simp || allRankedOriginCouplets[0].author
+                  ? primaryOriginCouplet.author
+                  : primaryOriginCouplet.author_simp || primaryOriginCouplet.author
               }}《{{
                 script === 'trad'
-                  ? allRankedOriginCouplets[0].title
-                  : allRankedOriginCouplets[0].title_simp || allRankedOriginCouplets[0].title
+                  ? primaryOriginCouplet.title
+                  : primaryOriginCouplet.title_simp || primaryOriginCouplet.title
               }}》
             </span>
-            <div style="display: flex; align-items: center; gap: 5px">
+            <div v-if="isPrimaryOriginParallel" style="display: flex; align-items: center; gap: 5px">
               <span
-                v-for="st in allRankedOriginCouplets[0].styles"
+                v-for="st in primaryOriginCouplet.styles"
                 :key="`ost-${st}`"
                 class="poetic-badge badge-style"
               >
                 {{ formatPoeticTag(st, script) }}
               </span>
               <span class="poetic-badge badge-tier">
-                {{ formatTierLabel(allRankedOriginCouplets[0].tier, script) }}
+                {{ formatTierLabel(primaryOriginCouplet.tier, script) }}
               </span>
-              <span style="font-weight: 700">
-                {{ formatScorePoints(allRankedOriginCouplets[0].live_score) }} {{ uiText('分', '分', script) }}
+              <span style="font-weight: 700" data-testid="origin-couplet-score">
+                {{ formatScorePoints(primaryOriginCouplet.live_score) }} {{ uiText('分', '分', script) }}
+              </span>
+            </div>
+            <div v-else style="display: flex; align-items: center; gap: 5px">
+              <span
+                class="poetic-badge badge-prose-ref"
+                data-testid="origin-non-parallel-badge"
+              >
+                {{ uiText('散行非對仗', '散行非对仗', script) }}
               </span>
             </div>
           </div>
@@ -1253,12 +1568,12 @@ onBeforeUnmount(() => {
             <span>
               {{
                 script === 'trad'
-                  ? allRankedOriginCouplets[0].up_text_trad
-                  : allRankedOriginCouplets[0].up_text_simp
+                  ? primaryOriginCouplet.up_text_trad
+                  : primaryOriginCouplet.up_text_simp
               }}，{{
                 script === 'trad'
-                  ? allRankedOriginCouplets[0].down_text_trad
-                  : allRankedOriginCouplets[0].down_text_simp
+                  ? primaryOriginCouplet.down_text_trad
+                  : primaryOriginCouplet.down_text_simp
               }}。
             </span>
             <button
@@ -1266,7 +1581,7 @@ onBeforeUnmount(() => {
               class="secondary-btn"
               style="padding: 3px 10px; font-size: 0.76rem"
               data-testid="inspect-origin-couplet-btn"
-              @click="selectCandidateCard(allRankedOriginCouplets[0])"
+              @click="selectCandidateCard(primaryOriginCouplet)"
             >
               {{ uiText('賞析原聯', '赏析原联', script) }}
             </button>
@@ -1408,9 +1723,11 @@ onBeforeUnmount(() => {
             v-for="(cand, idx) in visibleCandidates"
             :key="cand.line_id"
             v-memo="[
+              idx,
               cand.line_id,
               cand.live_score,
               cand.feedback_verdict,
+              cand.defects.length,
               feedbackPending,
               script,
               selectedLineId === cand.line_id,
@@ -1443,7 +1760,7 @@ onBeforeUnmount(() => {
 
           <!-- Expand All Top-100 Button -->
           <button
-            v-if="!showAll100 && filteredPartition.main.length > 30"
+            v-if="!showAll100 && !endorsedOnly && filteredPartition.main.length > 30"
             type="button"
             class="secondary-btn"
             style="align-self: center; padding: 8px 20px; margin-top: 4px"
@@ -1461,7 +1778,7 @@ onBeforeUnmount(() => {
 
           <!-- Folded Full-Hezhang Notice -->
           <button
-            v-if="foldFullHezhang && filteredPartition.foldedHezhang.length > 0"
+            v-if="foldFullHezhang && !endorsedOnly && filteredPartition.foldedHezhang.length > 0"
             type="button"
             class="secondary-btn"
             style="align-self: stretch; color: var(--badge-defect-fg); border-style: dashed"
@@ -1476,6 +1793,36 @@ onBeforeUnmount(() => {
               )
             }}
           </button>
+        </div>
+
+        <!-- Floating Zero-CLS Undo Toast for Poetic Feedback -->
+        <div
+          v-if="feedbackToast"
+          class="feedback-undo-toast"
+          role="status"
+          data-testid="feedback-undo-toast"
+        >
+          <span>{{ feedbackToastMessage }}</span>
+          <div style="display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0">
+            <button
+              type="button"
+              class="secondary-btn"
+              style="padding: 2px 9px; font-size: 0.75rem"
+              :disabled="feedbackPending"
+              data-testid="feedback-undo-btn"
+              @click="handleUndoFeedbackToast"
+            >
+              {{ uiText('撤銷', '撤销', script) }}
+            </button>
+            <button
+              type="button"
+              class="history-clear-btn"
+              :aria-label="uiText('關閉提示', '关闭提示', script)"
+              @click="clearFeedbackToast"
+            >
+              ✕
+            </button>
+          </div>
         </div>
       </main>
 
@@ -1536,6 +1883,7 @@ onBeforeUnmount(() => {
         >
           <InspectorPanel
             :candidate="selectedCandidate"
+            :query-profile="profileData"
             :script="script"
             :alpha="alpha"
             :wt="wt"

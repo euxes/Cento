@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import type { FeedbackReason, FeedbackVerdict, RankedCandidate, ScriptMode } from '../types'
 import {
+  formatDefectBadge,
   formatPoeticTag,
   formatScorePoints,
   formatTierLabel,
@@ -68,7 +69,7 @@ const displayDynasty = computed(() =>
 <template>
   <article
     class="candidate-card"
-    :class="{ selected }"
+    :class="{ selected, 'endorsed-card': candidate.feedback_verdict === 'up' }"
     tabindex="0"
     :aria-label="`${uiText('候選第', '候选第', script)} ${rank} ${uiText('副', '副', script)} ${script === 'trad' ? candidate.text_trad : candidate.text_simp}`"
     data-testid="candidate-card"
@@ -94,10 +95,10 @@ const displayDynasty = computed(() =>
       <div class="badges-wrap">
         <span
           v-if="candidate.feedback_verdict === 'up'"
-          class="poetic-badge badge-style"
+          class="poetic-badge badge-endorsed-seal"
           data-testid="badge-endorsed"
         >
-          {{ uiText('已認佳對', '已认佳对', script) }}
+          ★ {{ uiText('已認佳對', '已认佳对', script) }}
         </span>
 
         <span
@@ -132,7 +133,7 @@ const displayDynasty = computed(() =>
           :class="isSuspectDefect(df) ? 'badge-suspect' : 'badge-defect'"
           data-testid="badge-defect"
         >
-          {{ formatPoeticTag(df, script) }}
+          {{ formatDefectBadge(df, script, candidate) }}
         </span>
       </div>
     </div>
@@ -154,6 +155,8 @@ const displayDynasty = computed(() =>
       :cells="candidate.char_grid"
       :script="script"
       :candidate-role="candidate.candidate_role"
+      :defects="candidate.defects"
+      :defect-details="candidate.defect_details"
     />
 
     <div class="card-footer-row">

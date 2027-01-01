@@ -347,10 +347,11 @@ test.describe('Cento M8 Classical Poetics WebUI — CI Gate ⑥ E2E Suite', () =
     await page.getByTestId('toggle-strict-topo-btn').click()
     await expect(page.getByTestId('toggle-strict-topo-btn')).toContainText('僅看同格複字句')
 
-    // Endorse #1 as positive benchmark (`佳對`) -> badge `已認佳對` & active feedback banner appear
+    // Endorse #1 as positive benchmark (`佳對`) -> badge `★ 已認佳對`, whole-card highlight & active feedback banner appear
     await cards.first().getByTestId('card-feedback-up-btn').click()
     await expect(page.getByTestId('feedback-active-bar')).toBeVisible()
-    await expect(cards.first().getByTestId('badge-endorsed')).toHaveText('已認佳對')
+    await expect(cards.first().getByTestId('badge-endorsed')).toHaveText('★ 已認佳對')
+    await expect(cards.first()).toHaveClass(/endorsed-card/)
 
     // Critique #2 as `未應重字` -> triggers strict topology rescan removing non-repeating candidates
     if ((await cards.count()) > 1) {
@@ -484,6 +485,231 @@ test.describe('Cento M8 Classical Poetics WebUI — CI Gate ⑥ E2E Suite', () =
     await page.reload()
     await expect(page.getByTestId('search-history-bar')).toHaveCount(0)
 
+    expect(pageErrors).toEqual([])
+  })
+
+  test('8. v0.4.0 Poetics Overhaul: non-parallel origin couplet distinction, cadence & phrase capsules, repeat position badges, 3-tier UPOS & tri-layer commentary', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = []
+    page.on('pageerror', (err) => pageErrors.push(err.message))
+
+    await page.goto('/')
+    const searchInput = page.getByTestId('search-input')
+
+    // (a) Issue #8 Bug 4: Non-parallel prose origin couplet (`黃鶴一去不復返 / 白雲千載空悠悠`)
+    // shows pale-ink reference styling & `散行非對仗` badge WITHOUT misleading percentage score
+    await searchInput.fill('黄鹤一去不复返')
+    await page.getByTestId('search-submit-btn').click()
+
+    const origCard = page.getByTestId('origin-couplet-card')
+    await expect(origCard).toBeVisible()
+    await expect(origCard).toContainText('白雲千載空悠悠')
+    await expect(origCard).toHaveAttribute('data-origin-parallel', 'false')
+    await expect(origCard).toHaveClass(/is-non-parallel/)
+    await expect(origCard).toContainText('原詩本聯（散行非對仗 · 僅供出處參照）')
+    await expect(origCard.getByTestId('origin-non-parallel-badge')).toHaveText('散行非對仗')
+    await expect(origCard.getByTestId('origin-couplet-score')).toHaveCount(0)
+
+    // Clicking "賞析原聯" still opens per-character details & tri-layer card in right inspector
+    await origCard.getByTestId('inspect-origin-couplet-btn').click()
+    await expect(page.getByTestId('alignment-breakdown')).toBeVisible()
+    await expect(page.getByTestId('tri-layer-card')).toBeVisible()
+    await expect(page.getByTestId('gongdui-caliber-note')).toContainText('工對')
+
+    // (b) Issue #7 Suggestion 1: Cadence (`意節 2-2-3`), word/phrase capsules (`使君` · `家世` · `舊湖海`), and `當句自對`
+    await searchInput.fill('使君家世舊湖海')
+    await page.getByTestId('search-submit-btn').click()
+    await expect(page.getByTestId('candidate-card').first()).toBeVisible()
+
+    const profileBar = page.getByTestId('query-profile-bar')
+    await expect(profileBar.getByTestId('profile-cadence-pill')).toContainText('2-2-3')
+    const wordsBar = profileBar.getByTestId('profile-words-bar')
+    await expect(wordsBar).toBeVisible()
+    await expect(wordsBar).toContainText('使君')
+    await expect(wordsBar).toContainText('家世')
+    await expect(wordsBar).toContainText('舊湖海')
+    await expect(page.getByTestId('inspector-cadence-box')).toContainText('使君')
+
+    // Query with intra-line self-pairing (`花明月暗籠輕霧`) displays `當句自對` seal
+    await searchInput.fill('花明月暗籠輕霧')
+    await page.getByTestId('search-submit-btn').click()
+    await expect(page.getByTestId('profile-self-pair-badge')).toContainText('自對')
+
+    // (c) Issue #8 Bug 6 & Bug 7 + Issue #7 Suggestions 3 & 4 in Free Couplet Evaluator
+    await page.getByTestId('tab-explain').click()
+    const upInput = page.getByTestId('explain-up-input')
+    const downInput = page.getByTestId('explain-down-input')
+    const submitBtn = page.getByTestId('explain-submit-btn')
+    const resultBox = page.getByTestId('explain-result-box')
+
+    // Cross-position repeat (`撥草瞻風尋劍客 / 尋章摘句老鵰蟲`) -> exact position badge `異位重字：尋（上5/下1）` & grid conflict highlight
+    await upInput.fill('撥草瞻風尋劍客')
+    await downInput.fill('尋章摘句老鵰蟲')
+    await submitBtn.click()
+    await expect(resultBox).toBeVisible()
+    await expect(
+      resultBox.getByTestId('explain-badge-defect').filter({ hasText: '異位重字：尋（上5/下1）' })
+    ).toHaveCount(1)
+    const conflictCells = resultBox.locator('[data-testid="grid-char-cell"][data-repeat-conflict="true"]')
+    await expect(conflictCells).toHaveCount(2)
+    await expect(conflictCells.first()).toHaveAttribute('title', /尋/)
+
+    // `別易會難無可奈 / 履堅抱節有誰如` -> NO false `反對`, shows 3-tier UPOS (`詞性相稱` + `虛詞通對`) & caliber note
+    await upInput.fill('別易會難無可奈')
+    await downInput.fill('履堅抱節有誰如')
+    await submitBtn.click()
+    await expect(resultBox).not.toContainText('反對')
+    await expect(
+      resultBox.getByTestId('explain-upos-match-badge').filter({ hasText: '詞性相稱' }).first()
+    ).toBeVisible()
+    await expect(
+      resultBox.getByTestId('explain-upos-match-badge').filter({ hasText: '虛詞通對' }).first()
+    ).toBeVisible()
+    await expect(resultBox.getByTestId('explain-gongdui-caliber-note')).toContainText('寬對')
+
+    // Du Mu errata couplet (`千里暮山重疊翠 / 一溪寒水淺深清`) -> `工對` + tail color `謂詞通對`
+    await upInput.fill('千里暮山重疊翠')
+    await downInput.fill('一溪寒水淺深清')
+    await submitBtn.click()
+    await expect(resultBox.getByTestId('explain-badge-style')).toContainText(['工對'])
+    await expect(
+      resultBox.getByTestId('explain-upos-match-badge').filter({ hasText: '謂詞通對' }).first()
+    ).toBeVisible()
+
+    // Borrowed parallelism (`馬驕珠汗落 / 胡舞白題斜`) -> `借對` badge + F/S/ρ `對格三層品析` + deduplicated dual-reading `borrow_notes`
+    await upInput.fill('馬驕珠汗落')
+    await downInput.fill('胡舞白題斜')
+    await submitBtn.click()
+    await expect(resultBox.getByTestId('explain-badge-style')).toContainText(['借對'])
+    const triCard = resultBox.getByTestId('explain-tri-layer-card')
+    await expect(triCard).toBeVisible()
+    await expect(triCard.getByTestId('explain-tri-layer-form')).toContainText('形式對齊')
+    await expect(triCard.getByTestId('explain-tri-layer-relation')).toContainText('句間意脈')
+    await expect(triCard.getByTestId('explain-tri-layer-reading')).toContainText('字義取讀')
+    const borrowBox = triCard.getByTestId('explain-borrow-notes')
+    await expect(borrowBox).toBeVisible()
+    const singleBorrowText = await borrowBox.innerText()
+    expect(singleBorrowText).toContain('上聯第3字「珠」：')
+    expect(singleBorrowText.split('上聯第3字「珠」：').length - 1).toBe(1)
+
+    // Simplified toggle syncs tri-layer & borrow dual-reading notes seamlessly
+    await page.getByTestId('script-btn-simp').click()
+    await expect(triCard.getByTestId('explain-tri-layer-form')).toContainText('形式对齐')
+    await expect(triCard.getByTestId('explain-tri-layer-relation')).toContainText('句间意脉')
+    await expect(triCard.getByTestId('explain-tri-layer-reading')).toContainText('字义取读')
+    const simpBorrowText = await borrowBox.innerText()
+    expect(simpBorrowText).toContain('上联第3字「珠」：')
+    expect(simpBorrowText.split('上联第3字「珠」：').length - 1).toBe(1)
+    await page.getByTestId('script-btn-trad').click()
+
+    // Disyllabic borrowed parallelism (`酒債尋常行處有 / 人生七十古來稀`) -> multi-char span `上聯第3–4字「尋常」：` without duplicate prefix
+    await upInput.fill('酒債尋常行處有')
+    await downInput.fill('人生七十古來稀')
+    await submitBtn.click()
+    await expect(triCard.getByTestId('explain-borrow-notes')).toContainText('上聯第3–4字「尋常」：')
+    const disyllabicBorrowText = await triCard.getByTestId('explain-borrow-notes').innerText()
+    expect(disyllabicBorrowText.split('上聯第3–4字「尋常」：').length - 1).toBe(1)
+    expect(disyllabicBorrowText).not.toContain('上聯「尋常」：')
+
+    // Errata variant source bilingual sync (`全唐詩卷522校勘（底本訛作情）` <-> `全唐诗卷522校勘（底本讹作情）`)
+    await searchInput.fill('千里暮山重疊翠')
+    await page.getByTestId('search-submit-btn').click()
+    await page.getByTestId('origin-couplet-card').getByTestId('inspect-origin-couplet-btn').click()
+    const variantsBox = page.getByTestId('line-variants-box')
+    await expect(variantsBox).toContainText('全唐詩卷522校勘（底本訛作情）')
+    await page.getByTestId('script-btn-simp').click()
+    await expect(variantsBox).toContainText('全唐诗卷522校勘（底本讹作情）')
+    await page.getByTestId('script-btn-trad').click()
+
+    expect(pageErrors).toEqual([])
+  })
+
+  test('9. Endorsed couplet whole-card highlight, "只看已標佳對 (N)" filter & jump-to-#32, in-place scroll stability, and one-click undo toast', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = []
+    page.on('pageerror', (err) => pageErrors.push(err.message))
+
+    await page.goto('/')
+    await page.request.delete('/api/feedback?query=山光悅鳥性')
+
+    const searchInput = page.getByTestId('search-input')
+    await searchInput.fill('山光悅鳥性')
+    await page.getByTestId('search-submit-btn').click()
+
+    const cards = page.getByTestId('candidate-card')
+    await expect(cards.first()).toBeVisible()
+
+    // Expand beyond Top-30 if available so we can endorse a deep card (e.g. #32)
+    const expandBtn = page.getByTestId('expand-all-btn')
+    if ((await expandBtn.count()) > 0) {
+      await expandBtn.click()
+    }
+    const totalCount = await cards.count()
+    expect(totalCount).toBeGreaterThan(5)
+    const targetIdx = totalCount >= 32 ? 31 : Math.max(4, totalCount - 2)
+    const targetCard = cards.nth(targetIdx)
+    const targetLineId = await targetCard.getAttribute('data-line-id')
+    expect(targetLineId).toBeTruthy()
+
+    // Scroll `.col-feed` so targetCard sits cleanly in the middle of the viewport
+    await page.evaluate((lineId) => {
+      const feed = document.querySelector('.col-feed') as HTMLElement
+      const el = feed.querySelector(`[data-line-id="${lineId}"]`) as HTMLElement
+      if (feed && el) {
+        const feedRect = feed.getBoundingClientRect()
+        const elRect = el.getBoundingClientRect()
+        feed.scrollTop += elRect.top - feedRect.top - 180
+      }
+    }, targetLineId)
+
+    const beforeTop = await page
+      .locator(`[data-testid="candidate-card"][data-line-id="${targetLineId}"]`)
+      .evaluate((el) => el.getBoundingClientRect().top)
+
+    // Click "佳對" -> card rank jumps due to +0.06 boost + backend rescan, yet viewport position stays anchored!
+    await page
+      .locator(`[data-testid="candidate-card"][data-line-id="${targetLineId}"]`)
+      .getByTestId('card-feedback-up-btn')
+      .click()
+
+    const anchoredCard = page.locator(
+      `[data-testid="candidate-card"][data-line-id="${targetLineId}"]`
+    )
+    await expect(anchoredCard).toHaveClass(/endorsed-card/)
+    await expect(anchoredCard.getByTestId('badge-endorsed')).toHaveText('★ 已認佳對')
+    await expect(page.getByTestId('feedback-undo-toast')).toBeVisible()
+
+    const afterTop = await anchoredCard.evaluate((el) => el.getBoundingClientRect().top)
+    expect(Math.abs(afterTop - beforeTop)).toBeLessThanOrEqual(16)
+
+    // Toggle "★ 只看已標佳對 (1)" -> pins only the endorsed card at #1
+    const endorsedFilterBtn = page.getByTestId('toggle-endorsed-only-btn')
+    await expect(endorsedFilterBtn).toContainText('只看已標佳對 (1)')
+    await endorsedFilterBtn.click()
+    await expect(endorsedFilterBtn).toHaveAttribute('aria-pressed', 'true')
+    await expect(cards).toHaveCount(1)
+    await expect(cards.first()).toHaveAttribute('data-line-id', targetLineId!)
+
+    // Untoggle "★ 只看已標佳對 (1)" -> restores full list; scroll to top & test "定位至已標佳對"
+    await endorsedFilterBtn.click()
+    await expect(endorsedFilterBtn).toHaveAttribute('aria-pressed', 'false')
+    expect(await cards.count()).toBeGreaterThan(1)
+
+    await page.evaluate(() => {
+      const feed = document.querySelector('.col-feed') as HTMLElement
+      if (feed) feed.scrollTop = 0
+    })
+    await page.getByTestId('jump-to-endorsed-btn').click()
+    await expect(anchoredCard).toHaveClass(/selected/)
+
+    // Click "撤銷" on the floating undo toast -> reverts endorsement cleanly
+    await page.getByTestId('feedback-undo-btn').click()
+    await expect(page.getByTestId('feedback-undo-toast')).toHaveCount(0)
+    await expect(page.getByTestId('toggle-endorsed-only-btn')).toHaveCount(0)
+
+    await page.request.delete('/api/feedback?query=山光悅鳥性')
     expect(pageErrors).toEqual([])
   })
 })
