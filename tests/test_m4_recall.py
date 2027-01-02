@@ -540,3 +540,111 @@ def test_v040_self_pair_32b_packing_recall_boost_and_controlled_mc_borrows(tmp_p
         (1024, 1026, 32768, 2, 32768, 32768, SEM_BIT_COLOR_LIGHT | 32768),
     )
     assert 6 not in hits_dumu
+
+
+def test_v050_tail3_attributive_nominal_boost_and_two_tier_bounded_adaptive_recall(tmp_path: Path) -> None:
+    """Issue #10 Bug 2/3 & #11 §1: Tail-3 `ADJ+NOUN+NOUN` construction weighting + `K_scan=260` bounded adaptive recall."""
+    from cento.constants import BUCKETS_DIR, CORPUS_DB_PATH
+    from cento.recall.retriever import RECALL_MAX_TOTAL_CANDIDATES
+
+    # 1. Synthetic verification of Tail-3 `ADJ+N+N` boost over `VERB+N+N` lead verb + adaptive guard at rank #105
+    b_dir = tmp_path / "buck_v050"
+    b_dir.mkdir()
+    N = 180
+    recs = np.zeros(N, dtype=BUCKET_RECORD_DTYPE)
+    recs["line_id"] = np.arange(N, dtype=np.int32)
+    recs["poem_id"] = np.arange(N, dtype=np.int32)
+    recs["flags"] = np.uint8(7 << 1)
+    recs["rhythm_neg"] = np.uint8(8)
+
+    # Rows 0..104: high-score base lines (`N+N+N+N + ADJ+N+N`, perfect semantic match on all slots)
+    for r in range(105):
+        for i, (tb, u) in enumerate(((1, 0), (2, 0), (2, 0), (1, 0), (1, 3), (2, 0), (1, 0))):
+            recs[r]["char_sig"][i] = pack_char_sig(tb, u, 0)
+        recs[r]["sem_masks"] = np.array([256, 512, 512, 512, 4, 2, 2], dtype=np.uint16)
+
+    # Row 105: near-cutoff score (within 5.5%) but hard UPOS & rhythm-tone mismatch on pos 1 -> MUST BE REJECTED!
+    recs[105] = recs[0]
+    recs[105]["line_id"] = 105
+    recs[105]["char_sig"][1] = pack_char_sig(1, 2, 0)  # same Ping tone as query pos 1 & VERB vs NOUN
+
+    # Row 106: `2-2-1-2` lead-verb candidate (`VERB+N+N` at tail-3 with `SEM_BIT_ACTION_STATE`) -> penalized below `ADJ/NOUN+N+N`!
+    recs[106] = recs[0]
+    recs[106]["line_id"] = 106
+    recs[106]["char_sig"][4] = pack_char_sig(1, 2, 0)
+    recs[106]["sem_masks"][4] = SEM_BIT_ACTION_STATE
+
+    # Row 107: valid structure-guarded `2-2-3` candidate (`NOUN+N+N` modifier at pos 4, macro-nature on pos 5 -> ~3.8% below #100)
+    # lands at rank #106 within the 5.5% margin -> MUST BE RESCUED by adaptive recall!
+    recs[107] = recs[0]
+    recs[107]["line_id"] = 107
+    recs[107]["char_sig"][4] = pack_char_sig(1, 0, 0)
+    recs[107]["sem_masks"][5] = SEM_BIT_ASTRONOMY
+
+    for b in BUCKETS:
+        np.save(b_dir / f"{b}_records.npy", recs if b == "7_P" else np.zeros(0, dtype=BUCKET_RECORD_DTYPE))
+        np.save(b_dir / f"{b}_line_ids.npy", recs["line_id"] if b == "7_P" else np.zeros(0, dtype=np.int32))
+
+    ret_syn = TriChannelRetriever(buckets_dir=b_dir, enable_channel_c=False)
+    try:
+        q_223 = {
+            "norm_text": "使君家世舊湖海",
+            "length": 7,
+            "inferred_role": "up",
+            "target_bucket": "7_P",
+            "tone_bits": (2, 1, 1, 2, 2, 1, 2),
+            "coarse_upos": (0, 0, 0, 0, 3, 0, 0),
+            "sem_masks": (256, 512, 512, 512, SEM_BIT_ACTION_STATE, 2, 2),
+            "func_mask": 0,
+            "rhythm_id": 8,
+            "intra_topo_id": 0,
+        }
+        b_syn = ret_syn.retrieve(q_223)
+        recalled_ids = {c.line_id for c in b_syn.candidates}
+        assert 107 in recalled_ids, "Structure-guarded candidate at rank > 100 must be rescued by adaptive recall!"
+        assert 105 not in recalled_ids, "Hard-UPOS/rhythm-mismatched candidate outside Top-100 must NOT enter adaptive pool!"
+        assert 106 not in recalled_ids, "Tail-3 transitive lead-verb `VERB+N+N` must rank below `ADJ/NOUN+N+N`!"
+        assert b_syn.count <= 136
+    finally:
+        ret_syn.close()
+
+    # 2. Production corpus regression gate (when `corpus.sqlite` & rebuilt 4-bucket `.npy` are present)
+    if not (CORPUS_DB_PATH.is_file() and (BUCKETS_DIR / "7_P_records.npy").is_file()):
+        return
+
+    import sqlite3
+    from cento.profile.profiler import LineProfiler
+
+    profiler = LineProfiler()
+    conn = sqlite3.connect(f"file:{CORPUS_DB_PATH}?mode=ro", uri=True)
+    try:
+        for enable_c in (False, True):
+            if enable_c and not (BUCKETS_DIR / "7_P_ccpoem_sq8.faiss").is_file():
+                continue
+            ret_prod = TriChannelRetriever(buckets_dir=BUCKETS_DIR, enable_channel_c=enable_c)
+            try:
+                for q_txt, must_hit, max_rank in (
+                    ("使君家世舊湖海", "禪老家風古少林", 5),
+                    ("使君家世舊湖海", "勾踐舊國古會稽", 15),
+                    ("使君家世舊湖海", "人家門戶小樓臺", 20),
+                    ("砌下落梅如雪亂", "檻前輕浪帶鷗來", RECALL_MAX_TOTAL_CANDIDATES),
+                    ("尋章摘句老鵰蟲", "撥草瞻風尋劍客", RECALL_MAX_TOTAL_CANDIDATES),
+                ):
+                    qp = profiler.profile_line(q_txt)
+                    batch = ret_prod.retrieve(qp, top_k_c=(40 if enable_c else 0))
+                    assert batch.count <= RECALL_MAX_TOTAL_CANDIDATES
+                    lids = [c.line_id for c in batch.candidates]
+                    rows = dict(
+                        conn.execute(
+                            f"SELECT line_id, norm_text FROM lines WHERE line_id IN ({','.join('?' * len(lids))})",
+                            lids,
+                        ).fetchall()
+                    )
+                    ranked_txts = [rows.get(lid, "") for lid in lids]
+                    assert must_hit in ranked_txts, f"Missing `{must_hit}` for `{q_txt}` (enable_c={enable_c})"
+                    rk = ranked_txts.index(must_hit) + 1
+                    assert rk <= max_rank, f"`{must_hit}` ranked #{rk} > #{max_rank} for `{q_txt}`"
+            finally:
+                ret_prod.close()
+    finally:
+        conn.close()
