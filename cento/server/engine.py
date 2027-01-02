@@ -77,6 +77,7 @@ from cento.constants import (
     TONE_TO_BITS,
     TONE_ZE,
     WEIGHTS_JSON_PATH,
+    WORD_STRUCTURE_LIANMIAN_TRAD,
 )
 from cento.scoring.defects import content_rep_groups, detect_line_self_pair, evaluate_intra_topology
 from cento.scoring.scorer import is_origin_couplet_parallel
@@ -492,7 +493,7 @@ def _tone_from_any(tone_val: Any, tone_bit_val: Any = None) -> tuple[str, str]:
 
 
 def _infer_word_structure_trad(sub_text: str, sub_upos: list[int]) -> str:
-    """Infer classical word/phrase structure label (`偏正/主謂/動賓/並列/動補/數名/介賓/領字/虛詞/單字`)."""
+    """Infer classical word/phrase structure label (`偏正/主謂/動賓/並列/動補/數名/介賓/聯綿/領字/虛詞/單字`)."""
     n = len(sub_upos)
     if n <= 1:
         u0 = sub_upos[0] if sub_upos else 0
@@ -503,6 +504,10 @@ def _infer_word_structure_trad(sub_text: str, sub_upos: list[int]) -> str:
         return "單字"
     u0, u1 = sub_upos[0], sub_upos[1]
     if n == 2:
+        from cento.profile.upos import CLASSICAL_LIANMIAN_UPOS
+
+        if sub_text in CLASSICAL_LIANMIAN_UPOS:
+            return WORD_STRUCTURE_LIANMIAN_TRAD
         if u0 == 5:
             return "數名"
         if u0 == 8 and u1 in (0, 1, 6):
@@ -586,13 +591,15 @@ def _derive_fallback_profile_layers(
     if rhythm_str and rhythm_str not in segments_out:
         segments_out.append(rhythm_str)
 
-    sp_calc = detect_line_self_pair(norm_text, upos_ids, sem_masks)
+    sp_calc = detect_line_self_pair(norm_text, upos_ids, sem_masks, word_spans=spans)
     self_pair_out: dict[str, Any] = {
         "active": bool(sp_calc["active"]),
         "kind": sp_calc["kind"],
+        "slot_type": str(sp_calc.get("slot_type", "none")),
         "label_trad": str(sp_calc["label_trad"]),
         "label_simp": str(sp_calc["label_simp"]),
         "positions": [int(p) for p in sp_calc["positions"]],
+        "is_vo_parallel": bool(sp_calc.get("is_vo_parallel", False)),
     }
     return words_out, segments_out, self_pair_out
 
@@ -1282,26 +1289,10 @@ class CentoEngine:
         if not onnx_path.is_file() or not meta_path.is_file():
             export_upos_int8_onnx(onnx_output_path=onnx_path, meta_output_path=meta_path)
 
-        # Construct `ClassicalUposTagger` directly with arena-disabled `SessionOptions` on first load
-        # (saves ~115 MB ORT CPU memory arena without double session allocation).
-        lean_tagger = ClassicalUposTagger.__new__(ClassicalUposTagger)
-        lean_tagger.onnx_path = onnx_path
-        lean_tagger.meta_path = meta_path
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        lean_tagger.cls_id = int(meta["cls_token_id"])
-        lean_tagger.sep_id = int(meta["sep_token_id"])
-        lean_tagger.unk_id = int(meta["unk_token_id"])
-        lean_tagger.pad_id = int(meta["pad_token_id"])
-        lean_tagger.vocab = {str(k): int(v) for k, v in meta["vocab"].items()}
-        lean_tagger.id2label = {int(k): str(v) for k, v in meta["id2label"].items()}
-        lean_tagger._mask_cache = {
-            7: np.ones((1, 7), dtype=np.int64),
-            9: np.ones((1, 9), dtype=np.int64),
-        }
-        lean_tagger.session = ort.InferenceSession(
-            str(onnx_path),
-            sess_options=build_ort_session_options(self.intra_op_threads),
-            providers=["CPUExecutionProvider"],
+        lean_tagger = ClassicalUposTagger(
+            onnx_path=onnx_path,
+            meta_path=meta_path,
+            intra_op_num_threads=self.intra_op_threads,
         )
 
         kwargs: dict[str, Any] = {"onnx_path": onnx_path, "upos_tagger": lean_tagger}
@@ -1612,7 +1603,7 @@ class CentoEngine:
                 from cento.profile.upos import derive_poetic_segments
 
                 if "segments" in lp_fields:
-                    replace_kwargs["segments"] = derive_poetic_segments(L, w_spans, rhy_str)
+                    replace_kwargs["segments"] = derive_poetic_segments(L, w_spans, rhy_str, c_upos)
                 if "words" in lp_fields:
                     replace_kwargs["words"] = build_word_profiles(canonical_norm, w_spans, c_upos, s_masks, f_mask)
                 sp_code, sp_dict = detect_self_pair(canonical_norm, w_spans, c_upos, s_masks, f_mask)
@@ -2320,6 +2311,14 @@ class CentoEngine:
         ccpoem_cos = await asyncio.to_thread(self._compute_pair_cosine_sync, up_prof, down_prof)
         rerank_cos = float(ccpoem_cos) if ccpoem_cos is not None else 0.0
 
+        pre_tail_valid, _ = self._check_tail_tones(up_prof, down_prof)
+        pre_swapped_valid, _ = self._check_tail_tones(down_prof, up_prof) if not pre_tail_valid else (False, None)
+        pre_roles_reversed = bool(not pre_tail_valid and pre_swapped_valid)
+        # Enforce AGENTS.md Rule 3: OnnxReranker strictly expects `[CLS] upper_ze [SEP] lower_ping [SEP]`
+        rr_slot1_prof = down_prof if pre_roles_reversed else up_prof
+        rr_slot2_prof = up_prof if pre_roles_reversed else down_prof
+        rr_slot2_event = up_event if pre_roles_reversed else down_event
+
         degraded = False
         degrade_reason: str | None = None
         rerank_out: dict[str, float] | None = None
@@ -2345,15 +2344,17 @@ class CentoEngine:
                 if hasattr(self._reranker, "score_couplet"):
                     rerank_out = await asyncio.to_thread(
                         self._reranker.score_couplet,
-                        up_prof,
-                        down_prof,
+                        rr_slot1_prof,
+                        rr_slot2_prof,
                         rerank_cos,
                     )
                 else:
-                    cand_view = _EnrichedCandidate(down_prof, {"text_trad": down_event["norm_text"]}, "down")
+                    cand_view = _EnrichedCandidate(
+                        rr_slot2_prof, {"text_trad": rr_slot2_event["norm_text"]}, "down"
+                    )
                     outs = await asyncio.to_thread(
                         self._reranker.score_pairs,
-                        up_prof,
+                        rr_slot1_prof,
                         [cand_view],
                     )
                     rerank_out = outs[0] if outs else None

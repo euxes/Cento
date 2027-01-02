@@ -699,8 +699,32 @@ class BucketScanner:
                 w_pos_i=float(w_pos[i]),
                 w_tone_i=float(w_tone[i]),
             )
+            # Tail-3 attributive nominal compound (`舊湖海 [ADJ+NOUN+NOUN]` <-> `古少林 / 小樓臺`, NOT `困路岐 [VERB+N+N]`)
+            is_tail3_attr_nominal = (
+                i == L - 3
+                and not is_f
+                and u_i == 3
+                and int(coarse_upos[i + 1]) in (0, 1)
+                and int(coarse_upos[i + 2]) in (0, 1)
+            )
+            if is_tail3_attr_nominal:
+                noun_mod_mask = (_SIG_FUNC == 0) & (_SIG_UPOS == 0)
+                cur_u = UPOS_COMPAT_MATRIX[3, _SIG_UPOS]
+                boost_noun = np.maximum(cur_u, np.float32(0.90)) - cur_u
+                lut = lut + np.float32(float(w_pos[i]) * 0.88) * np.where(noun_mod_mask, boost_noun, np.float32(0.0))
+                iso_attr_mask = (_SIG_FUNC == 0) & ((_SIG_UPOS == 3) | (_SIG_UPOS == 0))
+                propn_attr_mask = (_SIG_FUNC == 0) & (_SIG_UPOS == 1)
+                lead_verb_mask = (_SIG_UPOS == 2) | (_SIG_UPOS == 7) | (_SIG_UPOS == 8)
+                lut = (
+                    lut
+                    + np.where(iso_attr_mask, np.float32(0.48 * float(w_pos[i])), np.float32(0.0))
+                    + np.where(propn_attr_mask, np.float32(0.24 * float(w_pos[i])), np.float32(0.0))
+                    - np.where(lead_verb_mask, np.float32(0.68 * float(w_pos[i])), np.float32(0.0))
+                )
+                if int(sem_masks[i]) == SEM_BIT_ACTION_STATE:
+                    w_sem[i] *= np.float32(0.25)
             # Symmetric disyllabic modifier-noun head (`浮世 [ADJ+NOUN]` <-> `暮年 [NOUN+NOUN]`)
-            if i in (0, 2) and i + 1 < L and int(coarse_upos[i + 1]) == 0 and u_i in (0, 3):
+            elif i in (0, 2) and i + 1 < L and int(coarse_upos[i + 1]) in (0, 1) and u_i in (0, 3):
                 mod_mask = (_SIG_UPOS == 0) | (_SIG_UPOS == 3)
                 cur_u = UPOS_COMPAT_MATRIX[min(11, max(0, u_i)), _SIG_UPOS]
                 boost_u = np.maximum(cur_u, np.float32(0.88)) - cur_u
@@ -840,10 +864,9 @@ class BucketScanner:
                 if pos_ops:
                     borrow_specs.append(pos_ops)
 
-        # Shift any negative penalty entries (e.g. tail particle `-1.2` or feedback penalty) by a constant `>= 0`
-        # so all candidate relative differences stay 100% exact while `uint16` Pair LUTs never underflow!
-        has_fb_upos_pen = bool(feedback_spec and feedback_spec.get("neg_upos_penalties"))
-        for i in (range(L) if has_fb_upos_pen else (L - 1,)):
+        # Shift any negative penalty entries (e.g. tail particle `-1.2`, tail-3 lead-verb suppression, or feedback penalty)
+        # by a constant `>= 0` so all candidate relative differences stay 100% exact while `uint16` Pair LUTs never underflow!
+        for i in range(L):
             min_v = float(pos_luts[i].min())
             if min_v < 0.0:
                 pos_luts[i] = pos_luts[i] - np.float32(min_v)

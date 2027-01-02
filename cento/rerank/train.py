@@ -796,6 +796,722 @@ def evaluate_reranker_and_gates(
     }
 
 
+def _refresh_splits_with_v050_profiles(
+    splits: dict[str, list[dict[str, Any]]],
+    online_profiler: Any | None = None,
+) -> None:
+    """Refresh `up_mini_prof`, `down_mini_prof`, and 18-dim `explicit_feats` in-memory using v0.5.0 profiles."""
+    import sqlite3
+    from cento.constants import CORPUS_DB_PATH, PROFILES_DIR
+    from cento.profile.profiler import detect_self_pair
+
+    all_txts: set[str] = set()
+    for groups in splits.values():
+        for g in groups:
+            all_txts.add(str(g["up"]))
+            for c in g["candidates"]:
+                all_txts.add(str(c["down"]))
+
+    prof_lookup: dict[str, dict[str, Any]] = {}
+    if CORPUS_DB_PATH.is_file() and (PROFILES_DIR / "coarse_upos.npy").is_file():
+        cu_arr = np.load(PROFILES_DIR / "coarse_upos.npy", mmap_mode="r")
+        sm_arr = np.load(PROFILES_DIR / "sem_masks.npy", mmap_mode="r")
+        rh_arr = np.load(PROFILES_DIR / "rhythm_id.npy", mmap_mode="r")
+        tp_arr = np.load(PROFILES_DIR / "intra_topo_id.npy", mmap_mode="r")
+        ng_arr = np.load(PROFILES_DIR / "neg_flag.npy", mmap_mode="r")
+        sp_arr = (
+            np.load(PROFILES_DIR / "self_pair.npy", mmap_mode="r")
+            if (PROFILES_DIR / "self_pair.npy").is_file()
+            else None
+        )
+        txt_list = sorted(all_txts)
+        conn = sqlite3.connect(f"file:{CORPUS_DB_PATH}?mode=ro", uri=True)
+        try:
+            for st in range(0, len(txt_list), 800):
+                chunk = txt_list[st : st + 800]
+                q_marks = ",".join("?" * len(chunk))
+                for lid_r, txt_r in conn.execute(
+                    f"SELECT MIN(line_id), norm_text FROM lines WHERE norm_text IN ({q_marks}) GROUP BY norm_text",
+                    chunk,
+                ):
+                    lid = int(lid_r)
+                    t_s = str(txt_r)
+                    L = len(t_s)
+                    if L in (5, 7) and 0 <= lid < cu_arr.shape[0]:
+                        prof_lookup[t_s] = {
+                            "norm_text": t_s,
+                            "length": L,
+                            "coarse_upos": [int(x) for x in cu_arr[lid, :L]],
+                            "sem_masks": [int(x) for x in sm_arr[lid, :L]],
+                            "rhythm_id": int(rh_arr[lid]),
+                            "intra_topo_id": int(tp_arr[lid]),
+                            "neg_flag": int(ng_arr[lid]),
+                            "self_pair_mask": int(sp_arr[lid]) if sp_arr is not None else 0,
+                        }
+        finally:
+            conn.close()
+
+    for txt_m in sorted(all_txts - set(prof_lookup.keys())):
+        L_m = len(txt_m)
+        if L_m not in (5, 7):
+            continue
+        if online_profiler is not None:
+            p_obj = online_profiler.profile_line(txt_m)
+            sp_c, _ = detect_self_pair(txt_m, (), p_obj.coarse_upos[:L_m], p_obj.sem_masks[:L_m], p_obj.func_mask)
+            prof_lookup[txt_m] = {
+                "norm_text": txt_m,
+                "length": L_m,
+                "coarse_upos": [int(x) for x in p_obj.coarse_upos[:L_m]],
+                "sem_masks": [int(x) for x in p_obj.sem_masks[:L_m]],
+                "rhythm_id": int(p_obj.rhythm_id),
+                "intra_topo_id": int(p_obj.intra_topo_id),
+                "neg_flag": int(p_obj.neg_flag),
+                "self_pair_mask": int(sp_c),
+            }
+
+    for groups in splits.values():
+        for g in groups:
+            u_txt = str(g["up"])
+            u_mp = prof_lookup.get(u_txt) or g.get("up_mini_prof")
+            if u_mp is None:
+                continue
+            g["up_mini_prof"] = copy.deepcopy(u_mp)
+            cands = g["candidates"]
+            d_mps: list[dict[str, Any]] = []
+            cos_vals: list[float] = []
+            ok_all = True
+            for c in cands:
+                d_mp = prof_lookup.get(str(c["down"])) or c.get("down_mini_prof")
+                if d_mp is None:
+                    ok_all = False
+                    break
+                c["down_mini_prof"] = copy.deepcopy(d_mp)
+                d_mps.append(d_mp)
+                raw_ef = c.get("explicit_feats")
+                c_cos = c.get("ccpoem_cos")
+                if c_cos is None:
+                    c_cos = float(raw_ef[17]) if (isinstance(raw_ef, list) and len(raw_ef) >= 18) else 0.25
+                cos_vals.append(float(c_cos))
+            if ok_all and d_mps:
+                new_ef = build_explicit_features_batch([u_mp] * len(d_mps), d_mps, ccpoem_cos=cos_vals)
+                for idx_c, c in enumerate(cands):
+                    c["explicit_feats"] = [round(float(x), 5) for x in new_ef[idx_c]]
+
+
+def _mine_v050_four_class_adversarial_groups(
+    *,
+    forbidden_pids: set[int],
+    forbidden_txts: set[str],
+    tr_pool_by_len: dict[int, list[tuple[str, int, dict[str, Any]]]],
+    rng: np.random.Generator,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Mine 4 targeted adversarial hard-negative & structural-positive group families (Issue #11 §7.3):
+    (a) `2-2-3` 3-char attributive nominal vs `2-2-1-2` transitive lead-verb mismatch (+ VO+VO+3tail Cento);
+    (b) Single-line cliché/internal antonym (`是非/古今`) vs true symmetric intra-line `self_pair` (`北將/南官`);
+    (c) Isolated single-char cross-domain homophone borrow (`露/豚`, `珠/白`) with orthogonal remaining words;
+    (d) Indivisible Lianmian compound (`邂逅/徘徊`) vs `ADV+VERB` (`行看/已凝`) & same-UPOS cross-macro mismatch.
+    """
+    import sqlite3
+    from cento.constants import (
+        BUCKETS_DIR,
+        CORPUS_DB_PATH,
+        PROCESSED_DATA_DIR,
+        SEM_BIT_ARCHITECTURE,
+        SEM_BIT_ARTIFACT,
+        SEM_BIT_ASTRONOMY,
+        SEM_BIT_EMOTION_SENSE,
+        SEM_BIT_FAUNA,
+        SEM_BIT_FLORA,
+        SEM_BIT_FOOD_GEM,
+        SEM_BIT_GEOGRAPHY,
+        SEM_BIT_HUMAN_BODY,
+        SEM_BIT_LIT_OFFICE,
+        SEM_BIT_SEASON_TIME,
+    )
+    from cento.profile.upos import CLASSICAL_LIANMIAN_UPOS
+    from cento.recall.borrow_dict import CONTROLLED_MC_HOMOPHONE_BORROWS
+    from cento.rerank.features import _LEXICAL_CLICHE_COMPOUNDS
+
+    if not CORPUS_DB_PATH.is_file():
+        return [], {}
+
+    forb_pids = set(forbidden_pids)
+    forb_txts = set(forbidden_txts) | {
+        "使君家世舊湖海", "禪老家風古少林", "勾踐舊國古會稽", "人家門戶小樓臺", "白首儒生困路岐",
+        "砌下落梅如雪亂", "檻前輕浪帶鷗來", "尋章摘句老鵰蟲", "撥草瞻風尋劍客",
+        "何人左手作右字", "無騎北將服南官", "不見前賢畏後生", "莫似北客歌南風", "繫肘方書識是非", "曾讀前書笑古今",
+        "邂逅孤豚笑肥牛", "行看勁氣噓長虹", "已凝重露資清氣", "愁聞獨鶴悲寒角", "快逐豐狐搜狡兔",
+    }
+    eval_1000_p = PROCESSED_DATA_DIR / "eval" / "eval_queries_1000.jsonl"
+    if eval_1000_p.is_file():
+        for line_s in eval_1000_p.read_text(encoding="utf-8").splitlines():
+            if line_s.strip():
+                row_j = json.loads(line_s)
+                if row_j.get("query"):
+                    forb_txts.add(str(row_j["query"]))
+                if row_j.get("query_trad"):
+                    forb_txts.add(str(row_j["query_trad"]))
+                if row_j.get("poem_id") is not None and int(row_j["poem_id"]) >= 0:
+                    forb_pids.add(int(row_j["poem_id"]))
+
+    conn = sqlite3.connect(f"file:{CORPUS_DB_PATH}?mode=ro", uri=True)
+    try:
+        ft_list = sorted(forb_txts)
+        for st in range(0, len(ft_list), 800):
+            ch = ft_list[st : st + 800]
+            for (pid_r,) in conn.execute(
+                f"SELECT DISTINCT poem_id FROM lines WHERE norm_text IN ({','.join('?' * len(ch))})",
+                ch,
+            ):
+                forb_pids.add(int(pid_r))
+
+        b_recs: dict[str, np.ndarray] = {}
+        for b_n in ("7_Z", "7_P", "5_Z", "5_P"):
+            bp = BUCKETS_DIR / f"{b_n}_records.npy"
+            if not bp.is_file():
+                return [], {}
+            b_recs[b_n] = np.load(bp, mmap_mode="r")
+
+        def _sample_indices(b_n: str, mask: np.ndarray, cap: int) -> list[int]:
+            idxs = np.flatnonzero(mask)
+            if idxs.size == 0:
+                return []
+            if idxs.size > cap * 4:
+                sel_raw = rng.choice(idxs, size=cap * 4, replace=False)
+            else:
+                sel_raw = idxs.copy()
+                rng.shuffle(sel_raw)
+            recs_b = b_recs[b_n]
+            out_i: list[int] = []
+            for idx_v in sel_raw:
+                iv = int(idx_v)
+                if int(recs_b["poem_id"][iv]) not in forb_pids and int(recs_b["intra_topo_id"][iv]) == 0:
+                    out_i.append(iv)
+                    if len(out_i) >= cap:
+                        break
+            return out_i
+
+        zu7 = (b_recs["7_Z"]["char_sig"] >> 2) & 0x0F
+        pu7 = (b_recs["7_P"]["char_sig"] >> 2) & 0x0F
+        zf7 = (b_recs["7_Z"]["char_sig"] >> 6) & 0x01
+        pf7 = (b_recs["7_P"]["char_sig"] >> 6) & 0x01
+        zsp7 = (b_recs["7_Z"]["flags"] >> 4) & 0x0F
+        psp7 = (b_recs["7_P"]["flags"] >> 4) & 0x0F
+
+        zu5 = (b_recs["5_Z"]["char_sig"][:, :5] >> 2) & 0x0F
+        pu5 = (b_recs["5_P"]["char_sig"][:, :5] >> 2) & 0x0F
+        zf5 = (b_recs["5_Z"]["char_sig"][:, :5] >> 6) & 0x01
+        pf5 = (b_recs["5_P"]["char_sig"][:, :5] >> 6) & 0x01
+        zsp5 = (b_recs["5_Z"]["flags"] >> 4) & 0x0F
+        psp5 = (b_recs["5_P"]["flags"] >> 4) & 0x0F
+
+        # Candidate index pools across 7-char and 5-char buckets
+        pools_idx: dict[str, list[int]] = {
+            # (a) 2-2-3 attributive nominal vs 2-2-1-2 lead verb + VO+VO+3tail
+            "a7_z_nom": _sample_indices(
+                "7_Z",
+                np.isin(zu7[:, 0], [0, 1, 3]) & np.isin(zu7[:, 1], [0, 1])
+                & np.isin(zu7[:, 2], [0, 1, 3]) & np.isin(zu7[:, 3], [0, 1])
+                & (zu7[:, 4] == 3) & (zf7[:, 4] == 0) & np.isin(zu7[:, 5], [0, 1]) & np.isin(zu7[:, 6], [0, 1]),
+                450,
+            ),
+            "a7_p_nom": _sample_indices(
+                "7_P",
+                np.isin(pu7[:, 0], [0, 1, 3]) & np.isin(pu7[:, 1], [0, 1])
+                & np.isin(pu7[:, 2], [0, 1, 3]) & np.isin(pu7[:, 3], [0, 1])
+                & np.isin(pu7[:, 4], [0, 3]) & (pf7[:, 4] == 0) & np.isin(pu7[:, 5], [0, 1]) & np.isin(pu7[:, 6], [0, 1]),
+                800,
+            ),
+            "a7_p_lead": _sample_indices(
+                "7_P",
+                np.isin(pu7[:, 0], [0, 1, 3]) & np.isin(pu7[:, 1], [0, 1])
+                & np.isin(pu7[:, 2], [0, 1, 3]) & np.isin(pu7[:, 3], [0, 1])
+                & (pu7[:, 4] == 2) & np.isin(pu7[:, 5], [0, 1]) & np.isin(pu7[:, 6], [0, 1]),
+                900,
+            ),
+            "a5_z_nom": _sample_indices(
+                "5_Z",
+                np.isin(zu5[:, 0], [0, 1, 3]) & np.isin(zu5[:, 1], [0, 1])
+                & (zu5[:, 2] == 3) & (zf5[:, 2] == 0) & np.isin(zu5[:, 3], [0, 1]) & np.isin(zu5[:, 4], [0, 1]),
+                200,
+            ),
+            "a5_p_nom": _sample_indices(
+                "5_P",
+                np.isin(pu5[:, 0], [0, 1, 3]) & np.isin(pu5[:, 1], [0, 1])
+                & np.isin(pu5[:, 2], [0, 3]) & (pf5[:, 2] == 0) & np.isin(pu5[:, 3], [0, 1]) & np.isin(pu5[:, 4], [0, 1]),
+                400,
+            ),
+            "a5_p_lead": _sample_indices(
+                "5_P",
+                np.isin(pu5[:, 0], [0, 1, 3]) & np.isin(pu5[:, 1], [0, 1])
+                & (pu5[:, 2] == 2) & np.isin(pu5[:, 3], [0, 1]) & np.isin(pu5[:, 4], [0, 1]),
+                400,
+            ),
+            "vo7_z": _sample_indices(
+                "7_Z",
+                (zu7[:, 0] == 2) & np.isin(zu7[:, 1], [0, 1]) & (zu7[:, 2] == 2) & np.isin(zu7[:, 3], [0, 1])
+                & np.isin(zu7[:, 4], [2, 3]) & np.isin(zu7[:, 5], [0, 1]) & np.isin(zu7[:, 6], [0, 1]),
+                320,
+            ),
+            "vo7_p": _sample_indices(
+                "7_P",
+                (pu7[:, 0] == 2) & np.isin(pu7[:, 1], [0, 1]) & (pu7[:, 2] == 2) & np.isin(pu7[:, 3], [0, 1])
+                & np.isin(pu7[:, 4], [2, 3]) & np.isin(pu7[:, 5], [0, 1]) & np.isin(pu7[:, 6], [0, 1]),
+                500,
+            ),
+            # (b) Symmetric self_pair pools & non-self_pair cliché candidate scan pools
+            "sp7_z9": _sample_indices("7_Z", zsp7 == 9, 250),
+            "sp7_p9": _sample_indices("7_P", psp7 == 9, 360),
+            "sp7_z5": _sample_indices("7_Z", zsp7 == 5, 300),
+            "sp7_p5": _sample_indices("7_P", psp7 == 5, 400),
+            "sp5_z9": _sample_indices("5_Z", zsp5 == 9, 220),
+            "sp5_p9": _sample_indices("5_P", psp5 == 9, 240),
+            "nosp7_p": _sample_indices("7_P", (psp7 == 0) & (pu7[:, 4] == 2), 6000),
+            "nosp5_p": _sample_indices("5_P", (psp5 == 0) & (pu5[:, 2] == 2), 3500),
+            # (c) & (d) Rich content / `[head2] + [mod+N] + V + [mod+N]` pools
+            "d7_z_vv": _sample_indices(
+                "7_Z",
+                np.isin(zu7[:, 0], [2, 3]) & np.isin(zu7[:, 1], [2, 3])
+                & np.isin(zu7[:, 2], [0, 3]) & np.isin(zu7[:, 3], [0, 1])
+                & (zu7[:, 4] == 2) & np.isin(zu7[:, 5], [0, 3]) & np.isin(zu7[:, 6], [0, 1]),
+                1800,
+            ),
+            "d7_p_vv": _sample_indices(
+                "7_P",
+                np.isin(pu7[:, 0], [2, 3]) & np.isin(pu7[:, 1], [2, 3])
+                & np.isin(pu7[:, 2], [0, 3]) & np.isin(pu7[:, 3], [0, 1])
+                & (pu7[:, 4] == 2) & np.isin(pu7[:, 5], [0, 3]) & np.isin(pu7[:, 6], [0, 1]),
+                2200,
+            ),
+            "d7_z_adv": _sample_indices(
+                "7_Z",
+                np.isin(zu7[:, 0], [4, 7]) & (zu7[:, 1] == 2)
+                & np.isin(zu7[:, 2], [0, 3]) & np.isin(zu7[:, 3], [0, 1])
+                & (zu7[:, 4] == 2) & np.isin(zu7[:, 5], [0, 3]) & np.isin(zu7[:, 6], [0, 1]),
+                1800,
+            ),
+            "d7_p_adv": _sample_indices(
+                "7_P",
+                np.isin(pu7[:, 0], [4, 7]) & (pu7[:, 1] == 2)
+                & np.isin(pu7[:, 2], [0, 3]) & np.isin(pu7[:, 3], [0, 1])
+                & (pu7[:, 4] == 2) & np.isin(pu7[:, 5], [0, 3]) & np.isin(pu7[:, 6], [0, 1]),
+                2200,
+            ),
+        }
+
+        bucket_for_key = {
+            k: ("7_Z" if "7_z" in k else ("7_P" if "7_p" in k else ("5_Z" if "5_z" in k else "5_P")))
+            for k in pools_idx
+        }
+        need_lids_set: set[int] = set()
+        for k, idxs in pools_idx.items():
+            rb = b_recs[bucket_for_key[k]]
+            for iv in idxs:
+                need_lids_set.add(int(rb["line_id"][iv]))
+
+        need_lids = sorted(need_lids_set)
+        txt_map: dict[int, str] = {}
+        for st in range(0, len(need_lids), 800):
+            ch = need_lids[st : st + 800]
+            for lid_r, pid_r, txt_r in conn.execute(
+                f"SELECT line_id, poem_id, norm_text FROM lines WHERE line_id IN ({','.join('?' * len(ch))})",
+                ch,
+            ):
+                if int(pid_r) not in forb_pids and str(txt_r) not in forb_txts:
+                    txt_map[int(lid_r)] = str(txt_r)
+    finally:
+        conn.close()
+
+    def _to_entry(b_n: str, iv: int) -> tuple[int, str, dict[str, Any]] | None:
+        rec = b_recs[b_n][iv]
+        lid = int(rec["line_id"])
+        txt = txt_map.get(lid)
+        if not txt:
+            return None
+        L = 5 if b_n.startswith("5_") else 7
+        if len(txt) != L:
+            return None
+        rn = int(rec["rhythm_neg"])
+        mp = {
+            "norm_text": txt,
+            "length": L,
+            "tone_bits": [int(rec["char_sig"][j]) & 0x03 for j in range(L)],
+            "coarse_upos": [min(11, (int(rec["char_sig"][j]) >> 2) & 0x0F) for j in range(L)],
+            "sem_masks": [int(rec["sem_masks"][j]) for j in range(L)],
+            "rhythm_id": rn & 0x3F,
+            "intra_topo_id": int(rec["intra_topo_id"]),
+            "neg_flag": (rn >> 7) & 1,
+            "self_pair_mask": (int(rec["flags"]) >> 4) & 0x0F,
+        }
+        return int(rec["poem_id"]), txt, mp
+
+    pools: dict[str, list[tuple[int, str, dict[str, Any]]]] = {}
+    for k, idxs in pools_idx.items():
+        b_n = bucket_for_key[k]
+        items = [e for iv in idxs if (e := _to_entry(b_n, iv)) is not None]
+        pools[k] = items
+
+    def _no_char_col(t1: str, t2: str) -> bool:
+        return not any((ch in t1 and ch not in FUNCTION_CHARS) for ch in t2)
+
+    def _pivots_opposed(mp1: dict[str, Any], mp2: dict[str, Any]) -> bool:
+        L_p = int(mp1["length"])
+        tb1 = mp1.get("tone_bits", ())
+        tb2 = mp2.get("tone_bits", ())
+        if len(tb1) < L_p or len(tb2) < L_p:
+            return True
+        for pv in ((1, 3) if L_p == 5 else (1, 3, 5)):
+            q_t = int(tb1[pv]) & 0x03
+            c_t = int(tb2[pv]) & 0x03
+            if q_t == 1 and (c_t & 2) == 0:
+                return False
+            if q_t == 2 and (c_t & 1) == 0:
+                return False
+        return True
+
+    def _macro_mask(sem_v: int) -> int:
+        v = sem_v & 0x7FFF
+        m = 0
+        if v & (SEM_BIT_ASTRONOMY | SEM_BIT_GEOGRAPHY | SEM_BIT_SEASON_TIME | SEM_BIT_FLORA | SEM_BIT_FAUNA):
+            m |= 1
+        if v & (SEM_BIT_ARCHITECTURE | SEM_BIT_ARTIFACT | SEM_BIT_FOOD_GEM):
+            m |= 2
+        if v & (SEM_BIT_HUMAN_BODY | SEM_BIT_LIT_OFFICE | SEM_BIT_EMOTION_SENSE):
+            m |= 4
+        return m
+
+    def _make_group(
+        u_item: tuple[int, str, dict[str, Any]],
+        pos_item: tuple[int, str, dict[str, Any]],
+        neg1: tuple[int, str, dict[str, Any]],
+        neg2: tuple[int, str, dict[str, Any]],
+        tier_tag: str,
+        *,
+        pos_scores: tuple[float, float] = (0.95, 0.91),
+        neg_scores: tuple[float, float] = (0.32, 0.20),
+        weight: float = 1.30,
+    ) -> dict[str, Any] | None:
+        L = int(u_item[2]["length"])
+        r_pool = tr_pool_by_len.get(L, [])
+        if not r_pool:
+            return None
+        rd = r_pool[int(rng.integers(0, len(r_pool)))]
+        rd_item = (rd[1], rd[0], rd[2])
+        if len({u_item[0], pos_item[0], neg1[0], neg2[0]}) < 3:
+            return None
+        ef4 = build_explicit_features_batch(
+            [u_item[2]] * 4,
+            [pos_item[2], neg1[2], neg2[2], rd_item[2]],
+            ccpoem_cos=[0.24, 0.36, 0.34, 0.22],
+        )
+        cands = [
+            {
+                "role_in_group": f"v_{tier_tag}_pos",
+                "down": pos_item[1],
+                "down_poem_id": pos_item[0],
+                "explicit_feats": [round(float(v), 5) for v in ef4[0]],
+                "label_s_syn": pos_scores[0],
+                "label_s_sem": pos_scores[1],
+                "label_defects": [0.0, 0.0, 0.0],
+                "label_styles": [0.0, 0.0, 0.0],
+                "rel_grade": 3,
+            },
+            {
+                "role_in_group": f"v_{tier_tag}_hard1",
+                "down": neg1[1],
+                "down_poem_id": neg1[0],
+                "explicit_feats": [round(float(v), 5) for v in ef4[1]],
+                "label_s_syn": neg_scores[0],
+                "label_s_sem": neg_scores[1],
+                "label_defects": [0.0, 0.0, 0.0],
+                "label_styles": [0.0, 0.0, 0.0],
+                "rel_grade": 0,
+            },
+            {
+                "role_in_group": f"v_{tier_tag}_hard2",
+                "down": neg2[1],
+                "down_poem_id": neg2[0],
+                "explicit_feats": [round(float(v), 5) for v in ef4[2]],
+                "label_s_syn": max(0.20, round(neg_scores[0] - 0.03, 3)),
+                "label_s_sem": max(0.12, round(neg_scores[1] - 0.02, 3)),
+                "label_defects": [0.0, 0.0, 0.0],
+                "label_styles": [0.0, 0.0, 0.0],
+                "rel_grade": 0,
+            },
+            {
+                "role_in_group": "v_rand",
+                "down": rd_item[1],
+                "down_poem_id": rd_item[0],
+                "explicit_feats": [round(float(v), 5) for v in ef4[3]],
+                "label_s_syn": 0.14,
+                "label_s_sem": 0.08,
+                "label_defects": [0.0, 0.0, 0.0],
+                "label_styles": [0.0, 0.0, 0.0],
+                "rel_grade": 0,
+            },
+        ]
+        return {
+            "is_primary_query": False,
+            "poem_id": u_item[0],
+            "author": "對抗微調",
+            "dynasty": "唐宋",
+            "length": L,
+            "up": u_item[1],
+            "sample_weight": weight,
+            "consensus_tier": tier_tag,
+            "boundary_tags": [],
+            "distractor_poem_ids": [c["down_poem_id"] for c in cands],
+            "candidates": cands,
+        }
+
+    out_groups: list[dict[str, Any]] = []
+    counts: dict[str, int] = {"a_tail3_nom": 0, "b_self_pair_cliche": 0, "c_homophone_ortho": 0, "d_lianmian_domain": 0}
+
+    # --- (a) `2-2-3` 3-char attributive nominal vs `2-2-1-2` lead-verb mismatch (+ VO+VO+3tail) ---
+    for z_k, p_pos_k, p_neg_k, target_n in (
+        ("a7_z_nom", "a7_p_nom", "a7_p_lead", 380),
+        ("a5_z_nom", "a5_p_nom", "a5_p_lead", 100),
+    ):
+        zp, pp, pn = pools[z_k], pools[p_pos_k], pools[p_neg_k]
+        if len(zp) >= 10 and len(pp) >= 10 and len(pn) >= 10:
+            for gi in range(target_n):
+                u_it = zp[gi % len(zp)]
+                L_i = int(u_it[2]["length"])
+                best_pos = None
+                # Allow ~25% of isomorphic structural Cento positives to carry 1 cross/same-pos character
+                # so Cross-Encoder scores structural parallelism cleanly (leaving char-repeat delta to M6 rules!)
+                want_single_col = (gi % 4 == 3)
+                for off in range(min(90, len(pp))):
+                    cand = pp[(gi * 7 + off) % len(pp)]
+                    if cand[0] == u_it[0]:
+                        continue
+                    c_cols = sum(1 for ch in cand[1] if (ch in u_it[1] and ch not in FUNCTION_CHARS))
+                    if (want_single_col and c_cols > 1) or (not want_single_col and c_cols > 0):
+                        continue
+                    tone_ok = _pivots_opposed(u_it[2], cand[2])
+                    sem_ok = (int(u_it[2]["sem_masks"][L_i - 1]) & int(cand[2]["sem_masks"][L_i - 1]) & 0x7FFF) != 0
+                    if tone_ok and sem_ok and (not want_single_col or c_cols == 1):
+                        best_pos = cand
+                        break
+                    if best_pos is None or (tone_ok and c_cols == (1 if want_single_col else 0)):
+                        best_pos = cand
+                if best_pos is None:
+                    continue
+                # Select HARDEST `VERB+N+N` lead-verb negatives sharing front/tail nominal domains with `u_it`!
+                u_sm_a = u_it[2]["sem_masks"]
+                scored_negs: list[tuple[int, tuple[int, str, dict[str, Any]]]] = []
+                for off in range(min(120, len(pn))):
+                    nc = pn[(gi * 11 + off) % len(pn)]
+                    if nc[0] == u_it[0] or not _no_char_col(u_it[1], nc[1]):
+                        continue
+                    nsm = nc[2]["sem_masks"]
+                    ov_a = sum(1 for k_a in range(L_i) if k_a != (L_i - 3) and (int(u_sm_a[k_a]) & int(nsm[k_a]) & 0x7FFF) != 0)
+                    scored_negs.append((ov_a, nc))
+                if len(scored_negs) >= 2:
+                    scored_negs.sort(key=lambda x: -x[0])
+                    n1, n2 = scored_negs[0][1], scored_negs[1][1]
+                else:
+                    n1 = pn[(gi * 5) % len(pn)]
+                    n2 = pn[(gi * 5 + 3) % len(pn)]
+                g_obj = _make_group(u_it, best_pos, n1, n2, "v050_a_tail3_nom", pos_scores=(0.96, 0.92), neg_scores=(0.26, 0.16), weight=1.60)
+                if g_obj is not None:
+                    out_groups.append(g_obj)
+                    counts["a_tail3_nom"] += 1
+
+    if len(pools["vo7_z"]) >= 10 and len(pools["vo7_p"]) >= 10 and len(pools["a7_p_lead"]) >= 10:
+        zp_vo, pp_vo, pn_vo = pools["vo7_z"], pools["vo7_p"], pools["a7_p_lead"]
+        for gi in range(220):
+            u_it = zp_vo[gi % len(zp_vo)]
+            best_pos = None
+            want_cross_col = (gi % 3 == 2)
+            for off in range(min(80, len(pp_vo))):
+                cand = pp_vo[(gi * 5 + off) % len(pp_vo)]
+                if cand[0] == u_it[0]:
+                    continue
+                c_cols = sum(1 for ch in cand[1] if (ch in u_it[1] and ch not in FUNCTION_CHARS))
+                same_pos_col = any(u_it[1][k] == cand[1][k] and u_it[1][k] not in FUNCTION_CHARS for k in range(7))
+                if same_pos_col or c_cols > (1 if want_cross_col else 0):
+                    continue
+                tone_ok = _pivots_opposed(u_it[2], cand[2])
+                if tone_ok and (not want_cross_col or c_cols == 1):
+                    best_pos = cand
+                    break
+                if best_pos is None:
+                    best_pos = cand
+            if best_pos is None:
+                continue
+            n1 = pn_vo[(gi * 3) % len(pn_vo)]
+            n2 = pn_vo[(gi * 3 + 2) % len(pn_vo)]
+            g_obj = _make_group(u_it, best_pos, n1, n2, "v050_a_vovo_tail3", pos_scores=(0.95, 0.90), neg_scores=(0.28, 0.16), weight=1.45)
+            if g_obj is not None:
+                out_groups.append(g_obj)
+                counts["a_tail3_nom"] += 1
+
+    # --- (b) Single-line cliché (`是非/古今/...`) vs true symmetric intra-line `self_pair` ---
+    cliche_7 = [e for e in pools["nosp7_p"] if e[1][5:7] in _LEXICAL_CLICHE_COMPOUNDS or e[1][2:4] in _LEXICAL_CLICHE_COMPOUNDS]
+    cliche_5 = [e for e in pools["nosp5_p"] if e[1][3:5] in _LEXICAL_CLICHE_COMPOUNDS or e[1][0:2] in _LEXICAL_CLICHE_COMPOUNDS]
+    if len(cliche_7) < 10:
+        cliche_7 = pools["nosp7_p"][:200]
+    if len(cliche_5) < 10:
+        cliche_5 = pools["nosp5_p"][:150]
+
+    for z_k, p_k, cl_pool, target_n in (
+        ("sp7_z9", "sp7_p9", cliche_7, 150),
+        ("sp7_z5", "sp7_p5", cliche_7, 70),
+        ("sp5_z9", "sp5_p9", cliche_5, 60),
+    ):
+        zp_s, pp_s = pools[z_k], pools[p_k]
+        if len(zp_s) >= 8 and len(pp_s) >= 8 and len(cl_pool) >= 8:
+            for gi in range(target_n):
+                u_it = zp_s[gi % len(zp_s)]
+                best_pos = None
+                for off in range(min(60, len(pp_s))):
+                    cand = pp_s[(gi * 7 + off) % len(pp_s)]
+                    if cand[0] != u_it[0] and _no_char_col(u_it[1], cand[1]):
+                        if _pivots_opposed(u_it[2], cand[2]):
+                            best_pos = cand
+                            break
+                        if best_pos is None:
+                            best_pos = cand
+                if best_pos is None:
+                    continue
+                n1 = cl_pool[(gi * 3) % len(cl_pool)]
+                n2 = cl_pool[(gi * 3 + 1) % len(cl_pool)]
+                g_obj = _make_group(u_it, best_pos, n1, n2, "v050_b_sym_selfpair", pos_scores=(0.95, 0.92), neg_scores=(0.32, 0.20), weight=1.45)
+                if g_obj is not None:
+                    out_groups.append(g_obj)
+                    counts["b_self_pair_cliche"] += 1
+
+    # --- (c) Isolated single-char cross-domain homophone borrow with orthogonal remaining content words ---
+    homo_chars = {ch: ent.borrowed_mask for ch, ent in CONTROLLED_MC_HOMOPHONE_BORROWS.items() if ent.homophone is not None}
+    p_with_homo = [
+        e for e in (pools["d7_p_vv"] + pools["d7_p_adv"])
+        if any(ch in homo_chars for ch in e[1])
+    ]
+    z_content = pools["d7_z_vv"] + pools["a7_z_nom"]
+    p_content = pools["d7_p_vv"] + pools["a7_p_nom"]
+    if len(z_content) >= 20 and len(p_content) >= 20 and len(p_with_homo) >= 10:
+        for u_it in z_content:
+            if counts["c_homophone_ortho"] >= 200:
+                break
+            u_sm = u_it[2]["sem_masks"]
+            # Find an orthogonal homophone-bearing distractor
+            ortho_negs: list[tuple[int, str, dict[str, Any]]] = []
+            for h_cand in p_with_homo:
+                if h_cand[0] == u_it[0] or not _no_char_col(u_it[1], h_cand[1]):
+                    continue
+                d_sm = h_cand[2]["sem_masks"]
+                homo_hit = False
+                other_overlap = 0
+                for pos_i, ch_d in enumerate(h_cand[1]):
+                    b_m = homo_chars.get(ch_d, 0)
+                    if b_m and (u_sm[pos_i] & d_sm[pos_i] & 0x7FFF) == 0 and (u_sm[pos_i] & b_m) != 0:
+                        homo_hit = True
+                    elif (u_sm[pos_i] & d_sm[pos_i] & 0x7FFF) != 0:
+                        other_overlap += 1
+                if homo_hit and other_overlap == 0:
+                    ortho_negs.append(h_cand)
+                    if len(ortho_negs) >= 2:
+                        break
+            if len(ortho_negs) < 2:
+                continue
+            best_pos = None
+            for p_c in p_content:
+                if p_c[0] != u_it[0] and _no_char_col(u_it[1], p_c[1]):
+                    ov = sum(1 for k_i in (1, 3, 6) if (u_sm[k_i] & p_c[2]["sem_masks"][k_i] & 0x7FFF) != 0)
+                    if ov >= 2:
+                        best_pos = p_c
+                        break
+            if best_pos is None:
+                continue
+            g_obj = _make_group(u_it, best_pos, ortho_negs[0], ortho_negs[1], "v050_c_homo_ortho", pos_scores=(0.94, 0.90), neg_scores=(0.42, 0.17), weight=1.30)
+            if g_obj is not None:
+                out_groups.append(g_obj)
+                counts["c_homophone_ortho"] += 1
+
+    # --- (d) Indivisible Lianmian vs `ADV+VERB` & same-UPOS cross-macro core-noun mismatch (bidirectional!) ---
+    z_lm = [e for e in pools["d7_z_vv"] if e[1][:2] in CLASSICAL_LIANMIAN_UPOS]
+    p_lm = [e for e in pools["d7_p_vv"] if e[1][:2] in CLASSICAL_LIANMIAN_UPOS]
+    z_vv = pools["d7_z_vv"]
+    p_vv = pools["d7_p_vv"]
+    z_adv = pools["d7_z_adv"]
+    p_adv = pools["d7_p_adv"]
+
+    # d1: Upper line has Lianmian / V+V + matched core nouns -> positive V+V/Lianmian + same-macro nouns vs negative ADV+V + cross-macro nouns
+    z_d1_src = (z_lm * 3 + z_vv)[:400] if z_lm else z_vv[:400]
+    if len(z_d1_src) >= 10 and len(p_vv) >= 10 and len(p_adv) >= 10:
+        for gi, u_it in enumerate(z_d1_src):
+            if counts["d_lianmian_domain"] >= 150:
+                break
+            um3 = _macro_mask(u_it[2]["sem_masks"][3])
+            um6 = _macro_mask(u_it[2]["sem_masks"][6])
+            if um3 == 0 or um6 == 0:
+                continue
+            best_pos = None
+            p_src = (p_lm + p_vv) if p_lm else p_vv
+            for off in range(min(80, len(p_src))):
+                cand = p_src[(gi * 7 + off) % len(p_src)]
+                if cand[0] != u_it[0] and _no_char_col(u_it[1], cand[1]):
+                    if (_macro_mask(cand[2]["sem_masks"][3]) & um3) and (_macro_mask(cand[2]["sem_masks"][6]) & um6):
+                        best_pos = cand
+                        break
+            if best_pos is None:
+                continue
+            ortho_adv: list[tuple[int, str, dict[str, Any]]] = []
+            for off in range(min(120, len(p_adv))):
+                nc = p_adv[(gi * 11 + off) % len(p_adv)]
+                if nc[0] != u_it[0] and _no_char_col(u_it[1], nc[1]):
+                    if (_macro_mask(nc[2]["sem_masks"][3]) & um3) == 0 and (_macro_mask(nc[2]["sem_masks"][6]) & um6) == 0:
+                        ortho_adv.append(nc)
+                        if len(ortho_adv) >= 2:
+                            break
+            if len(ortho_adv) < 2:
+                continue
+            g_obj = _make_group(u_it, best_pos, ortho_adv[0], ortho_adv[1], "v050_d_lm_vs_adv", pos_scores=(0.95, 0.91), neg_scores=(0.34, 0.18), weight=1.35)
+            if g_obj is not None:
+                out_groups.append(g_obj)
+                counts["d_lianmian_domain"] += 1
+
+    # d2 (reverse slot symmetry for Ping-tail Lianmian queries like `邂逅孤豚笑肥牛` in slot 2):
+    # Upper `ADV+V` (`行看/已凝` pattern) prefers matched `ADV+V + same-domain` over mismatched `Lianmian/V+V + orthogonal fauna/artifact`!
+    p_d2_neg_pool = (p_lm * 4 + p_vv) if p_lm else p_vv
+    if len(z_adv) >= 10 and len(p_adv) >= 10 and len(p_d2_neg_pool) >= 10:
+        added_d2 = 0
+        for gi, u_it in enumerate(z_adv):
+            if added_d2 >= 140:
+                break
+            um3 = _macro_mask(u_it[2]["sem_masks"][3])
+            um6 = _macro_mask(u_it[2]["sem_masks"][6])
+            if um3 == 0 or um6 == 0:
+                continue
+            best_pos = None
+            for off in range(min(80, len(p_adv))):
+                cand = p_adv[(gi * 7 + off) % len(p_adv)]
+                if cand[0] != u_it[0] and _no_char_col(u_it[1], cand[1]):
+                    if (_macro_mask(cand[2]["sem_masks"][3]) & um3) and (_macro_mask(cand[2]["sem_masks"][6]) & um6):
+                        best_pos = cand
+                        break
+            if best_pos is None:
+                continue
+            ortho_lm: list[tuple[int, str, dict[str, Any]]] = []
+            for off in range(min(120, len(p_d2_neg_pool))):
+                nc = p_d2_neg_pool[(gi * 9 + off) % len(p_d2_neg_pool)]
+                if nc[0] != u_it[0] and _no_char_col(u_it[1], nc[1]):
+                    if (_macro_mask(nc[2]["sem_masks"][3]) & um3) == 0 and (_macro_mask(nc[2]["sem_masks"][6]) & um6) == 0:
+                        ortho_lm.append(nc)
+                        if len(ortho_lm) >= 2:
+                            break
+            if len(ortho_lm) < 2:
+                continue
+            g_obj = _make_group(u_it, best_pos, ortho_lm[0], ortho_lm[1], "v050_d_rev_adv_vs_lm", pos_scores=(0.93, 0.89), neg_scores=(0.34, 0.18), weight=1.35)
+            if g_obj is not None:
+                out_groups.append(g_obj)
+                counts["d_lianmian_domain"] += 1
+                added_d2 += 1
+
+    return out_groups, counts
+
+
 def _attach_predictions_to_groups(
     model: MultiTaskCrossEncoder,
     groups: list[dict[str, Any]],
@@ -920,6 +1636,11 @@ def run_full_m3_m5_pipeline(
         cached_syn_set = set()
         cached_mining_stats = {}
 
+    _refresh_splits_with_v050_profiles(
+        {"train": train_groups, "val": val_groups, "test": test_groups},
+        online_profiler=online_profiler,
+    )
+
     # Round 1: Train M5 Cross-Encoder `v1` with intra-split hard-negative slate augmentation (0 cross-split leakage!)
     aug_train_groups = list(train_groups)
     rng_aug = np.random.default_rng(seed)
@@ -967,7 +1688,7 @@ def run_full_m3_m5_pipeline(
                 and has_propn_pair
             ):
                 cento_pos_row = (d_txt_cand, d_pid_cand, d_mp_cand)
-            elif char_col >= 1 or (not rhy_ok) or upos_m < 0.72:
+            elif char_col >= 2 or (not rhy_ok) or upos_m < 0.72 or (char_col == 1 and upos_m < 0.82):
                 neg_rows.append((d_txt_cand, d_pid_cand, d_mp_cand))
 
         if len(neg_rows) < 3:
@@ -1081,11 +1802,12 @@ def run_full_m3_m5_pipeline(
                 & (p_upos[:, 4] <= 1) & (p_upos[:, 5] <= 1) & (p_upos[:, 6] <= 1)
                 & ((p_sems[:, 6] & 2) != 0)
             )
-            # Hard pseudo-2-2-3 geo distractors (`ADV+VERB` at slots 2-3, `PROPN+PROPN` or `NUM+NOUN` at slots 0-1)
+            # Hard pseudo-2-2-3 geo distractors (`ADV/ADP/PART+VERB` at slots 2-3 or `NUM/PRON` at slots 0-1;
+            # NEVER mislabel genuine `N+N + N+N + ADJ/PROPN+PROPN` 2-2-3 nominals as generic negatives!)
             p_pse_mask = (
                 (
-                    ((p_upos[:, 0] == 0) & (p_upos[:, 1] == 0) & ((p_upos[:, 2] != 2) | (p_upos[:, 3] != 2)))
-                    | ((p_upos[:, 0] != 0) | (p_upos[:, 1] != 0))
+                    ((p_upos[:, 0] == 0) & (p_upos[:, 1] == 0) & np.isin(p_upos[:, 2], [4, 7, 8, 9, 10]))
+                    | np.isin(p_upos[:, 0], [4, 5, 6, 7, 8, 9, 10])
                 )
                 & (p_upos[:, 4] <= 1) & (p_upos[:, 5] <= 1) & (p_upos[:, 6] == 1)
                 & ((p_sems[:, 6] & 2) != 0)
@@ -1237,6 +1959,16 @@ def run_full_m3_m5_pipeline(
                         "candidates": cands_c,
                     }
                 )
+
+        v050_adv_groups, v050_adv_counts = _mine_v050_four_class_adversarial_groups(
+            forbidden_pids=forbidden_pids,
+            forbidden_txts=forbidden_txts,
+            tr_pool_by_len=tr_pool_by_len,
+            rng=rng_aug,
+        )
+        if v050_adv_groups:
+            aug_train_groups.extend(v050_adv_groups)
+            print(f"[M5] Injected {len(v050_adv_groups)} v0.5.0 4-class adversarial groups: {v050_adv_counts}", flush=True)
 
     assert_zero_poem_leakage({"train": aug_train_groups, "val": val_groups, "test": test_groups})
     print(f"[M5] Training Round 1 (`v1`) on {len(aug_train_groups)} groups ({len(aug_train_groups)*4} pairs) using {device}...", flush=True)

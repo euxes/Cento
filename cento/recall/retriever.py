@@ -18,7 +18,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 
@@ -28,6 +28,7 @@ from cento.constants import (
     CORPUS_DB_PATH,
     DATASETS_DIR,
     EXTERNAL_DATA_DIR,
+    FUNCTION_UPOS_IDS,
     PROFILES_DIR,
     RECALL_QUOTA_A,
     RECALL_QUOTA_B,
@@ -106,31 +107,189 @@ class RecallBatch:
         return len(self.candidates)
 
 
+# Two-tier bounded adaptive Channel-A recall constants (Issue #10 Bug 3, #11 §1)
+RECALL_SCAN_CAP_A: int = 260
+RECALL_ADAPTIVE_EXTRA_MAX: int = 36
+RECALL_ADAPTIVE_SCORE_MARGIN: float = 0.055
+RECALL_MAX_TOTAL_CANDIDATES: int = 156
+
+
 def _infer_query_self_pair_recall_spec(
     norm_text: str,
     coarse_upos: Sequence[int],
     sem_masks: Sequence[int],
+    func_mask: int,
     raw_self_pair: Any,
     raw_self_pair_mask: Any,
 ) -> tuple[int, tuple[int, ...]]:
     """Derive 4-bit `self_pair_mask` (`kind[2b] | front_slot[1b] | cross_tail[1b]`) and cross-slot antonym positions."""
-    from cento.scoring.defects import detect_line_self_pair
+    from cento.profile.profiler import _INTRA_ANTONYM_SET, detect_self_pair
 
-    sp_info = detect_line_self_pair(norm_text, coarse_upos, sem_masks)
-    cross_ant_pos: tuple[int, ...] = tuple(sp_info["antonym_head_positions"])
+    sp_code, sp_dict = detect_self_pair(
+        norm_text,
+        word_spans=(),
+        coarse_upos=coarse_upos,
+        sem_masks=sem_masks,
+        func_mask=func_mask,
+    )
+    cross_ant_pos: tuple[int, ...] = ()
+    if (
+        sp_dict.get("active")
+        and sp_dict.get("kind") == "antonym"
+        and sp_dict.get("slot_type") in ("cross_2_5", "cross_0_3")
+    ):
+        pos_list = [int(p) for p in (sp_dict.get("positions") or ())]
+        if len(pos_list) == 4:
+            p0, p1, p2, p3 = pos_list
+            if (norm_text[p0], norm_text[p2]) in _INTRA_ANTONYM_SET:
+                cross_ant_pos = (p0, p2)
+            elif (norm_text[p1], norm_text[p3]) in _INTRA_ANTONYM_SET:
+                cross_ant_pos = (p1, p3)
+            else:
+                cross_ant_pos = (p0, p2)
 
     if raw_self_pair_mask is not None and int(raw_self_pair_mask) > 0:
         return int(raw_self_pair_mask) & 0x0F, cross_ant_pos
 
-    if isinstance(raw_self_pair, Mapping) and raw_self_pair.get("active"):
+    if isinstance(raw_self_pair, Mapping) and "active" in raw_self_pair:
+        if not raw_self_pair.get("active"):
+            return 0, ()
         kind_str = str(raw_self_pair.get("kind", "none"))
         k_bits = 1 if kind_str == "antonym" else (2 if kind_str == "parallel" else 0)
+        slot_type = str(raw_self_pair.get("slot_type", ""))
         pos_set = {int(p) for p in (raw_self_pair.get("positions") or ())}
-        front_bit = 4 if {0, 1, 2, 3}.issubset(pos_set) else 0
-        other_bit = 8 if (pos_set and not front_bit) else 0
-        return (k_bits | front_bit | other_bit) & 0x0F, cross_ant_pos
+        if slot_type == "head_0_2" or {0, 1, 2, 3}.issubset(pos_set):
+            slot_bit = 4
+        elif slot_type in ("cross_2_5", "cross_0_3") or pos_set:
+            slot_bit = 8
+        else:
+            slot_bit = 0
+        if not cross_ant_pos and slot_bit == 8 and k_bits == 1 and len(pos_set) == 4:
+            p0, p1, p2, p3 = sorted(pos_set)
+            if p2 < len(norm_text) and (norm_text[p0], norm_text[p2]) in _INTRA_ANTONYM_SET:
+                cross_ant_pos = (p0, p2)
+            elif p3 < len(norm_text) and (norm_text[p1], norm_text[p3]) in _INTRA_ANTONYM_SET:
+                cross_ant_pos = (p1, p3)
+            else:
+                cross_ant_pos = (p0, p2)
+        return (k_bits | slot_bit) & 0x0F, cross_ant_pos
 
-    return int(sp_info["mask"]) & 0x0F, cross_ant_pos
+    return int(sp_code) & 0x0F, cross_ant_pos
+
+
+def _passes_adaptive_structural_guard(
+    *,
+    length: int,
+    q_tone_bits: tuple[int, ...],
+    q_upos: tuple[int, ...],
+    q_func_mask: int,
+    q_rhythm_id: int,
+    q_topo_id: int,
+    q_sp_mask: int,
+    c_char_sig: Any,
+    c_rhythm_neg: int,
+    c_topo_id: int,
+    c_flags: int,
+) -> bool:
+    """Return True iff an expansion-pool candidate (`effective_ka..260`) satisfies:
+    1. Per-position zero hard UPOS mismatch (and no unrequested single-side char repetition);
+    2. Opposed tones on metrical rhythm points (2nd, 4th, [6th] chars) OR symmetric `self_pair` slot mask match.
+    """
+    if q_topo_id == 0 and c_topo_id != 0:
+        return False
+    if len(q_upos) < length or len(q_tone_bits) < length:
+        return False
+
+    c_rhy = int(c_rhythm_neg) & 0x0F
+    q_rhy = int(q_rhythm_id) & 0x0F
+    c_upos = [min(11, (int(c_char_sig[i]) >> 2) & 0x0F) for i in range(length)]
+    c_funcs = [(int(c_char_sig[i]) >> 6) & 0x01 for i in range(length)]
+    c_tones = [int(c_char_sig[i]) & 0x03 for i in range(length)]
+
+    t3 = length - 3
+    q_tail3_nom = (
+        q_upos[t3] == 3 and not ((q_func_mask >> t3) & 1) and q_upos[t3 + 1] in (0, 1) and q_upos[t3 + 2] in (0, 1)
+    )
+    c_tail3_nom = (
+        c_upos[t3] == 3 and not c_funcs[t3] and c_upos[t3 + 1] in (0, 1) and c_upos[t3 + 2] in (0, 1)
+    )
+
+    for i in range(length):
+        qu = q_upos[i]
+        cu = c_upos[i]
+        qf = bool((q_func_mask >> i) & 1) or (qu in FUNCTION_UPOS_IDS)
+        cf = bool(c_funcs[i]) or (cu in FUNCTION_UPOS_IDS)
+
+        if i == length - 1:
+            if (qu == 10) != (cu == 10):
+                return False
+            if qu == 10 and cu == 10:
+                continue
+
+        if i == t3 and ((q_tail3_nom and cu in (2, 7, 8)) or (c_tail3_nom and qu in (2, 7, 8))):
+            return False
+        if (
+            i == t3
+            and q_upos[t3 + 1] in (0, 1)
+            and q_upos[t3 + 2] in (0, 1)
+            and c_upos[t3 + 1] in (0, 1)
+            and c_upos[t3 + 2] in (0, 1)
+            and qu in (0, 1, 3)
+            and cu in (0, 1, 3)
+        ):
+            continue
+
+        if i in (0, 2) and i + 1 < length and q_upos[i + 1] in (0, 1) and c_upos[i + 1] in (0, 1):
+            if qu in (0, 1, 3) and cu in (0, 1, 3):
+                continue
+            if (qu == 3 and cu == 2) or (cu == 3 and qu == 2):
+                return False
+
+        if qu == cu and qu != 11:
+            continue
+        if qu in (0, 1) and cu in (0, 1):
+            continue
+        if qu in (2, 3) and cu in (2, 3):
+            continue
+        if (qu, cu) in ((4, 7), (7, 4)):
+            continue
+        if i != length - 1 and qf and cf:
+            continue
+        if i != length - 1 and ((qf and cu == 4) or (cf and qu == 4)):
+            continue
+        if (
+            length == 7
+            and i == 4
+            and q_rhy == 8
+            and c_rhy == 8
+            and q_upos[6] in (0, 1)
+            and c_upos[6] in (0, 1)
+            and qu in (2, 4, 7, 8)
+            and cu in (2, 4, 7, 8)
+        ):
+            continue
+        return False
+
+    c_sp_mask = (int(c_flags) >> 4) & 0x0F
+    if q_sp_mask != 0 and c_sp_mask != 0 and (q_sp_mask & 0x0C) == (c_sp_mask & 0x0C):
+        return True
+
+    pivots = (1, 3) if length == 5 else (1, 3, 5)
+    for p in pivots:
+        qt = q_tone_bits[p] & 0x03
+        ct = c_tones[p]
+        if qt == 1:
+            if (ct & 2) == 0:
+                return False
+        elif qt == 2:
+            if (ct & 1) == 0:
+                return False
+        elif qt == 3:
+            if ct == 0:
+                return False
+        else:
+            return False
+    return True
 
 
 class TriChannelRetriever:
@@ -283,6 +442,7 @@ class TriChannelRetriever:
             norm_text[:L],
             coarse_upos[:L],
             sem_masks[:L],
+            func_mask,
             _get("self_pair"),
             _get("self_pair_mask"),
         )
@@ -379,6 +539,12 @@ class TriChannelRetriever:
         effective_kb = int(top_k_b) if borrows else 0
         excl_lids: set[int] = set(int(x) for x in (feedback_spec.get("exclude_line_ids") or ())) if feedback_spec else set()
         strict_topo_flag: bool = bool(feedback_spec.get("strict_topo", False)) if feedback_spec else False
+        enable_adaptive_a = int(top_k_a) >= RECALL_QUOTA_A
+        scan_ka = (
+            max(effective_ka, RECALL_SCAN_CAP_A) + 1 + len(excl_lids)
+            if enable_adaptive_a
+            else (effective_ka + 1 + len(excl_lids))
+        )
 
         # Overlap Channel A+B NumPy scan (background) with ONNX query encode + FAISS SQ8 shard dispatch
         ab_fut = self._async_pool.submit(
@@ -392,7 +558,7 @@ class TriChannelRetriever:
             inferred_role=inferred_role,
             has_neg_polarity=has_neg,
             self_pair_mask=q_sp_mask,
-            top_k_a=effective_ka + 1 + len(excl_lids),
+            top_k_a=scan_ka,
             borrows=borrows,
             top_k_b=effective_kb,
             feedback_spec=feedback_spec,
@@ -417,22 +583,58 @@ class TriChannelRetriever:
         merged_by_lid: dict[int, dict[str, Any]] = {}
         need_cos_bpos: list[tuple[int, int]] = []  # (line_id, bucket_pos)
         count_a = 0
+        cutoff_raw_sc = 0.0
+        min_adaptive_sc = float("inf")
+        valid_seen_a = 0
+        adaptive_pool_a: list[tuple[int, int, float]] = []  # (line_id, b_pos, norm_sc)
         count_b = 0
         count_c = 0
 
         for b_pos, raw_sc in zip(pos_a.tolist(), sc_a.tolist()):
-            if count_a >= effective_ka:
-                break
-            lid = int(recs[b_pos]["line_id"])
-            if lid == q_line_id or lid in excl_lids or raw_sc <= 0:
+            if raw_sc <= 0:
                 continue
-            count_a += 1
-            merged_by_lid[lid] = {
-                "b_pos": int(b_pos),
-                "recall_score": float(raw_sc) / max_sc_a,
-                "ccpoem_cos": None,
-                "channels": ["A"],
-            }
+            rec_row = recs[b_pos]
+            lid = int(rec_row["line_id"])
+            if lid == q_line_id or lid in excl_lids:
+                continue
+            valid_seen_a += 1
+            if count_a < effective_ka:
+                count_a += 1
+                cutoff_raw_sc = float(raw_sc)
+                if count_a == effective_ka and enable_adaptive_a:
+                    min_adaptive_sc = cutoff_raw_sc - RECALL_ADAPTIVE_SCORE_MARGIN * max_sc_a
+                merged_by_lid[lid] = {
+                    "b_pos": int(b_pos),
+                    "recall_score": float(raw_sc) / max_sc_a,
+                    "ccpoem_cos": None,
+                    "channels": ["A"],
+                }
+                continue
+
+            if (
+                not enable_adaptive_a
+                or valid_seen_a > RECALL_SCAN_CAP_A
+                or len(adaptive_pool_a) >= RECALL_ADAPTIVE_EXTRA_MAX
+                or float(raw_sc) < min_adaptive_sc
+            ):
+                break
+            if strict_topo_flag and intra_topo_id != 0 and int(rec_row["intra_topo_id"]) == 0:
+                continue
+            if not _passes_adaptive_structural_guard(
+                length=L,
+                q_tone_bits=tone_bits[:L],
+                q_upos=coarse_upos[:L],
+                q_func_mask=func_mask,
+                q_rhythm_id=rhythm_id,
+                q_topo_id=intra_topo_id,
+                q_sp_mask=q_sp_mask,
+                c_char_sig=rec_row["char_sig"],
+                c_rhythm_neg=int(rec_row["rhythm_neg"]),
+                c_topo_id=int(rec_row["intra_topo_id"]),
+                c_flags=int(rec_row["flags"]),
+            ):
+                continue
+            adaptive_pool_a.append((lid, int(b_pos), float(raw_sc) / max_sc_a))
 
         for b_pos, raw_sc in zip(pos_b.tolist(), sc_b.tolist()):
             if count_b >= effective_kb:
@@ -478,6 +680,23 @@ class TriChannelRetriever:
                 if "C" not in entry["channels"]:
                     entry["channels"].append("C")
                 entry["ccpoem_cos"] = float(cos_val)
+
+        # Merge up to 36 structure-guarded Channel-A adaptive items while capping total rerank batch <= 156 (<= 5x32 ORT chunks)
+        for lid, b_pos_ext, norm_sc_ext in adaptive_pool_a:
+            entry = merged_by_lid.get(lid)
+            if entry is not None:
+                if "A" not in entry["channels"]:
+                    entry["channels"].insert(0, "A")
+                    count_a += 1
+                entry["recall_score"] = max(entry["recall_score"], norm_sc_ext)
+            elif len(merged_by_lid) < RECALL_MAX_TOTAL_CANDIDATES:
+                count_a += 1
+                merged_by_lid[lid] = {
+                    "b_pos": b_pos_ext,
+                    "recall_score": norm_sc_ext,
+                    "ccpoem_cos": None,
+                    "channels": ["A"],
+                }
 
         # Populate exact SQ8-reconstructed `ccpoem_cos` for A/B candidates outside Channel C Top-40 (<0.1ms)
         if q_vec is not None and faiss_idx is not None:

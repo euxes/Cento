@@ -16,6 +16,7 @@ from typing import Any, Literal, Mapping, Sequence
 import opencc
 
 from cento.constants import (
+    CLASSICAL_NEG_CHARS,
     COARSE_UPOS,
     COARSE_UPOS_LABELS_SIMP,
     COARSE_UPOS_LABELS_TRAD,
@@ -29,8 +30,14 @@ from cento.constants import (
     FUNCTION_CHARS,
     FUNCTION_UPOS_IDS,
     SAME_POS_EXEMPT_PARTICLES,
+    SELF_PAIR_SLOT_CROSS_0_3,
+    SELF_PAIR_SLOT_CROSS_2_5,
+    SELF_PAIR_SLOT_HEAD_0_2,
     SEM_BIT_COLOR_LIGHT,
+    SEM_BIT_EMOTION_SENSE,
     SEM_BIT_GEOGRAPHY,
+    SEM_BIT_HUMAN_BODY,
+    SEM_BIT_LIT_OFFICE,
     SEM_BIT_NUMBER_MEAS,
     SEM_BIT_STEM_PROPER,
     SEMANTIC_SHORT_LABELS_SIMP,
@@ -47,14 +54,26 @@ from cento.constants import (
     WEIGHTS_JSON_PATH,
 )
 from cento.profile.semantics import detect_prepositional_frame_slots
-from cento.profile.upos import CANONICAL_RHYTHMS
-from cento.recall.borrow_dict import BorrowDictionary, get_default_borrow_dict
+from cento.profile.upos import (
+    CANONICAL_RHYTHMS,
+    CLASSICAL_LIANMIAN_UPOS,
+    _COORDINATE_TAIL2_NOUNS,
+    _FIXED_CLASSICAL_NOUN_COMPOUNDS,
+    resolve_lexical_word_spans,
+)
+from cento.recall.borrow_dict import (
+    BorrowDictionary,
+    GEM_METAL_CHARS,
+    PURE_COLOR_CHARS,
+    get_default_borrow_dict,
+)
 from cento.recall.buckets import expand_to_macro_domain
 from cento.scoring.defects import (
     DefectAnalysis,
     LIUSHUI_CORRELATIVE_PAIRS,
     LexicalKnowledgeBase,
     _get_static_char_sem_mask,
+    _share_macro_domain,
     analyze_couplet_relations,
     canonical_topo_pattern,
     content_rep_groups,
@@ -95,6 +114,11 @@ _INTRANS_CHANGE_PREDS: frozenset[str] = frozenset("老衰深寒晚暮遠稀暗�
 _TRANS_COGNITIVE_VERBS: frozenset[str] = frozenset("知見聞看思求愛惜識記道說言謀貪圖誇憐憂")
 _FREQ_REPEAT_ADVS: frozenset[str] = frozenset("頻屢數常每再重疊")
 _DAYTIME_PERIOD_MODS: frozenset[str] = frozenset("朝暮晨夕晝夜早晚晏宵午旦")
+
+# Bits 0..14 cover all 15 non-generic nominal/attribute/emotion-sense semantic domains
+# (including `bit 14 = 0x4000 情志感官` for `鳥性/人心`; excludes only `bit 15 = 0x8000 動作性狀`).
+_NON_ACTION_SEM_MASK: int = 0x7FFF
+_HUMAN_DOMAIN_MASK: int = SEM_BIT_HUMAN_BODY | SEM_BIT_LIT_OFFICE | SEM_BIT_EMOTION_SENSE
 
 _NON_PARALLEL_ORIGIN_DEFECTS: frozenset[str] = frozenset(
     {
@@ -345,6 +369,130 @@ def _is_tail_color_state_pair(uc: str, u_id: int, dc: str, d_id: int) -> bool:
     )
 
 
+def _is_tail3_attributive_np_vs_lead_vo(up: _LineView, down: _LineView) -> bool:
+    """Detect tail-3 `[L-3:L]` 3-char attributive NP (`舊湖海`) vs `1+2` verbal/prep lead (`困路岐/葬洛陽`)."""
+    L = min(up.length, down.length)
+    if L not in (5, 7):
+        return False
+    t0 = L - 3
+    u_upos, d_upos = up.coarse_upos, down.coarse_upos
+    if u_upos[t0 + 2] not in (0, 1) or d_upos[t0 + 2] not in (0, 1):
+        return False
+    u_is_attr_np = u_upos[t0] in (0, 1, 3, 5) and u_upos[t0 + 1] in (0, 1, 5)
+    d_is_attr_np = d_upos[t0] in (0, 1, 3, 5) and d_upos[t0 + 1] in (0, 1, 5)
+    u_is_lead_vo = u_upos[t0] in (2, 8) and u_upos[t0 + 1] in (0, 1, 3, 5, 6)
+    d_is_lead_vo = d_upos[t0] in (2, 8) and d_upos[t0 + 1] in (0, 1, 3, 5, 6)
+    return bool((u_is_attr_np and d_is_lead_vo) or (d_is_attr_np and u_is_lead_vo))
+
+
+def _find_line_lianmian_spans(text: str) -> list[tuple[int, int]]:
+    L = len(text)
+    order = (0, 2, 3, 1) if L == 5 else ((0, 2, 5, 4, 1, 3) if L == 7 else tuple(range(max(0, L - 1))))
+    used = [False] * L
+    found: list[tuple[int, int]] = []
+    for s in order:
+        if s + 1 < L and not used[s] and not used[s + 1] and text[s : s + 2] in CLASSICAL_LIANMIAN_UPOS:
+            used[s] = True
+            used[s + 1] = True
+            found.append((s, s + 2))
+    return found
+
+
+def _has_lianmian_construct_mismatch(up: _LineView, down: _LineView) -> bool:
+    """Return True if an indivisible Lianmian word pairs against a non-Lianmian decomposable/misaligned phrase."""
+    L = min(up.length, down.length)
+    if L not in (5, 7):
+        return False
+    u_lms = set(_find_line_lianmian_spans(up.text_trad[:L]))
+    d_lms = set(_find_line_lianmian_spans(down.text_trad[:L]))
+    asym_lms = u_lms ^ d_lms
+    if not asym_lms:
+        return False
+    u_lex = set(resolve_lexical_word_spans(L, up.word_spans, up.coarse_upos)) if up.word_spans else set()
+    d_lex = set(resolve_lexical_word_spans(L, down.word_spans, down.coarse_upos)) if down.word_spans else set()
+    for s, e in asym_lms:
+        opp = down if (s, e) in u_lms else up
+        opp_lex = d_lex if (s, e) in u_lms else u_lex
+        if opp_lex and (s, e) not in opp_lex:
+            return True
+        c0 = min(11, max(0, opp.coarse_upos[s]))
+        c1 = min(11, max(0, opp.coarse_upos[s + 1]))
+        if c0 != c1 and not ({c0, c1} <= {0, 1}):
+            return True
+    return False
+
+
+def _has_homophone_or_cross_domain_borrow(
+    borrow_dict: BorrowDictionary,
+    up_text: str,
+    down_text: str,
+    orig_up_sems: Sequence[int],
+    orig_down_sems: Sequence[int],
+    borrow_hits: Mapping[int, int] | None,
+) -> bool:
+    """Return True if any active borrow hit relies on a cross-domain homophone (`露↔鷺`, `珠→朱`, `楊→羊`, `鴻→紅`)
+    or cross-class Duiyun pun rather than same-character polysemy (`尋常`, `咫尺`, `白首`, `青春`).
+    """
+    if not borrow_hits:
+        return False
+    L = min(len(up_text), len(down_text), len(orig_up_sems), len(orig_down_sems))
+    polysemy_positions: set[int] = set()
+    for i in range(L - 1):
+        u_sub = up_text[i : i + 2]
+        d_sub = down_text[i : i + 2]
+        if u_sub == d_sub:
+            continue
+        u_w = borrow_dict.word_borrows.get(u_sub)
+        d_w = borrow_dict.word_borrows.get(d_sub)
+        if u_w is not None:
+            for off in (0, 1):
+                pos = i + off
+                if pos in borrow_hits:
+                    hm_p = int(borrow_hits[pos])
+                    if (u_w[0][off] & int(orig_down_sems[pos]) & hm_p) != 0:
+                        polysemy_positions.add(pos)
+        if d_w is not None:
+            for off in (0, 1):
+                pos = i + off
+                if pos in borrow_hits:
+                    hm_p = int(borrow_hits[pos])
+                    if (d_w[0][off] & int(orig_up_sems[pos]) & hm_p) != 0:
+                        polysemy_positions.add(pos)
+
+    for pos, hit_mask in borrow_hits.items():
+        if pos in polysemy_positions or not (0 <= pos < L):
+            continue
+        hm = int(hit_mask)
+        uc, dc = up_text[pos], down_text[pos]
+        u_mc = borrow_dict.mc_entries.get(uc)
+        d_mc = borrow_dict.mc_entries.get(dc)
+        u_homo = bool(
+            u_mc is not None
+            and u_mc.homophone is not None
+            and (u_mc.borrowed_mask & hm) != 0
+            and (
+                (int(orig_up_sems[pos]) & hm) == 0
+                or (u_mc.trigger_on_pure_color_partner and dc in PURE_COLOR_CHARS and dc not in GEM_METAL_CHARS)
+            )
+        )
+        d_homo = bool(
+            d_mc is not None
+            and d_mc.homophone is not None
+            and (d_mc.borrowed_mask & hm) != 0
+            and (
+                (int(orig_down_sems[pos]) & hm) == 0
+                or (d_mc.trigger_on_pure_color_partner and uc in PURE_COLOR_CHARS and uc not in GEM_METAL_CHARS)
+            )
+        )
+        if u_homo or d_homo:
+            return True
+        u_poly1 = bool(u_mc is not None and u_mc.homophone is None and (u_mc.borrowed_mask & hm) != 0)
+        d_poly1 = bool(d_mc is not None and d_mc.homophone is None and (d_mc.borrowed_mask & hm) != 0)
+        if not (u_poly1 or d_poly1):
+            return True
+    return False
+
+
 @dataclass(slots=True, frozen=True)
 class _PosUposDetail:
     match: bool
@@ -374,6 +522,8 @@ def _compute_position_upos_details(
     u_f_mark, u_nom_slots = detect_prepositional_frame_slots(up.text_trad[:L])
     d_f_mark, d_nom_slots = detect_prepositional_frame_slots(down.text_trad[:L])
     both_framed = bool(u_nom_slots and d_nom_slots)
+    tail3_np_vo_split = _is_tail3_attributive_np_vs_lead_vo(up, down)
+    t0_tail3 = L - 3
 
     details: list[_PosUposDetail] = []
     for i in range(L):
@@ -399,14 +549,24 @@ def _compute_position_upos_details(
             details.append(_PosUposDetail(True, "exact", "詞性相稱", "词性相称"))
             continue
 
+        # Tail-3 `3-char attributive NP (舊湖海)` vs `1+2 verbal/prep lead (困路岐/葬洛陽)` hard split at `L - 3`
+        if i == t0_tail3 and tail3_np_vo_split and not in_dangju:
+            details.append(_PosUposDetail(False, "mismatch", "—", "—"))
+            continue
+
         # Disyllabic modifier-noun head check vs VO predicate head split
-        if i in (0, 2) and i + 1 < L:
+        mod_check_slots = (0, 2, 3) if L == 5 else (0, 2, 5)
+        if i in mod_check_slots and i + 1 < L:
             u_next = min(11, max(0, up.coarse_upos[i + 1]))
             d_next = min(11, max(0, down.coarse_upos[i + 1]))
-            if u_next in (0, 1) and d_next in (0, 1) and u_id in (0, 1, 3) and d_id in (0, 1, 3):
+            is_tail2_slot = (L == 5 and i == 3) or (L == 7 and i == 5)
+            tail2_paired = not is_tail2_slot or (
+                up.coarse_upos[i - 1] in (2, 4, 7, 8) and down.coarse_upos[i - 1] in (2, 4, 7, 8)
+            )
+            if tail2_paired and u_next in (0, 1) and d_next in (0, 1) and u_id in (0, 1, 3) and d_id in (0, 1, 3):
                 details.append(_PosUposDetail(True, "exact", "詞性相稱", "词性相称"))
                 continue
-            if not in_dangju and (
+            if i in (0, 2) and not in_dangju and (
                 (u_id == 3 and u_next in (0, 1) and d_id == 2)
                 or (d_id == 3 and d_next in (0, 1) and u_id == 2)
             ):
@@ -447,8 +607,9 @@ def _compute_position_upos_details(
         )
         is_func_pair = (
             i != L - 1
-            and (u_id in FUNCTION_UPOS_IDS or uc in FUNCTION_CHARS)
-            and (d_id in FUNCTION_UPOS_IDS or dc in FUNCTION_CHARS)
+            and uc != dc
+            and (u_id in FUNCTION_UPOS_IDS or uc in FUNCTION_CHARS or uc in CLASSICAL_NEG_CHARS)
+            and (d_id in FUNCTION_UPOS_IDS or dc in FUNCTION_CHARS or dc in CLASSICAL_NEG_CHARS)
         )
         if is_lead_aux_adv or is_rhy8_lead or is_func_pair:
             details.append(_PosUposDetail(True, "broad", "虛詞通對", "虚词通对"))
@@ -541,22 +702,51 @@ def _evaluate_gongdui_phrase_and_nominal_coherence(
         if (u_freq5 and d_day5) or (d_freq5 and u_day5):
             phrase_split = True
 
-    # 3. Core nominal fine-domain coherence (Wang Li《漢語詩律學》: `工對` requires aligned concrete categories,
-    #    downgrading loose cross-domain pairs like `路 [地理]` vs `朝 [朝廷]` in `醉鄉路穩宜頻到 / 望苑朝稀足晏眠`)
+    # 3. Core nominal fine-domain coherence (Wang Li《漢語詩律學》: `工對` requires aligned concrete/emotion categories,
+    #    downgrading loose cross-domain pairs like `路 [地理]` vs `朝 [朝廷]` in `醉鄉路穩宜頻到 / 望苑朝稀足晏眠`,
+    #    while preserving `0x4000 情志感官` and exempting modifier slots of matched disyllabic heads like `鳥性 / 人心`).
+    mod_head_slots: set[int] = {0}
+    if L == 5:
+        if up.rhythm_id in (0,) and down.rhythm_id in (0,):
+            mod_head_slots.add(2)
+        if (
+            up.rhythm_id in (1, 2, 4)
+            or down.rhythm_id in (1, 2, 4)
+            or (up.word_spans and (3, 5) in up.word_spans)
+            or (down.word_spans and (3, 5) in down.word_spans)
+            or (u_upos[2] in (2, 4, 7, 8) and d_upos[2] in (2, 4, 7, 8))
+        ):
+            mod_head_slots.add(3)
+    elif L == 7:
+        mod_head_slots.add(2)
+        if up.rhythm_id in (7, 10, 12) and down.rhythm_id in (7, 10, 12):
+            mod_head_slots.add(4)
+        if (
+            up.rhythm_id in (8, 11, 13, 14)
+            or down.rhythm_id in (8, 11, 13, 14)
+            or (up.word_spans and (5, 7) in up.word_spans)
+            or (down.word_spans and (5, 7) in down.word_spans)
+            or (u_upos[4] in (2, 3, 4, 7, 8) and d_upos[4] in (2, 3, 4, 7, 8))
+        ):
+            mod_head_slots.add(5)
+
     core_nom_total = 0
     core_nom_matched = 0
     for i in range(L):
         if i in b_set or i in t_set:
             continue
-        # Skip disyllabic modifier-noun attributive head (`暮年 / 浮世` at pos 0/2)
-        if i in (0, 2) and i + 1 < L and u_upos[i + 1] in (0, 1) and d_upos[i + 1] in (0, 1):
-            if u_upos[i] != d_upos[i] or (u_sems[i] & d_sems[i] & 0x3FFF) == 0:
-                # Only skip if it's clearly the modifier slot of a matched head noun (`山/水`, `年/世`)
-                if (u_sems[i + 1] & d_sems[i + 1] & 0x3FFF) != 0:
-                    continue
+        # Skip disyllabic modifier-noun attributive head (`暮年/浮世` at pos 0/2, `鳥性/人心` at 5-char pos 3 or 7-char pos 5)
+        if i in mod_head_slots and i + 1 < L and u_upos[i + 1] in (0, 1) and d_upos[i + 1] in (0, 1):
+            u_bi = u_txt[i : i + 2]
+            d_bi = d_txt[i : i + 2]
+            if u_bi not in _COORDINATE_TAIL2_NOUNS and d_bi not in _COORDINATE_TAIL2_NOUNS:
+                if u_upos[i] != d_upos[i] or (u_sems[i] & d_sems[i] & _NON_ACTION_SEM_MASK) == 0:
+                    # Only skip if it's clearly the modifier slot of a matched head noun (`山/水`, `年/世`, `性/心`)
+                    if (u_sems[i + 1] & d_sems[i + 1] & _NON_ACTION_SEM_MASK) != 0:
+                        continue
         if u_upos[i] in (0, 1, 5) and d_upos[i] in (0, 1, 5):
             core_nom_total += 1
-            if (int(u_sems[i]) & int(d_sems[i]) & 0x3FFF) != 0:
+            if (int(u_sems[i]) & int(d_sems[i]) & _NON_ACTION_SEM_MASK) != 0:
                 core_nom_matched += 1
 
     if core_nom_total >= 2 and not dangju_active:
@@ -590,6 +780,8 @@ def compute_rule_structural_scores(
     both_framed = bool(u_nom_slots and d_nom_slots)
     u_tail_part = is_clause_final_particle_tail(up.text_trad[:L], up.coarse_upos, up.sem_masks)
     d_tail_part = is_clause_final_particle_tail(down.text_trad[:L], down.coarse_upos, down.sem_masks)
+    tail3_np_vo_split = _is_tail3_attributive_np_vs_lead_vo(up, down)
+    t0_tail3 = L - 3
 
     for i in range(L):
         u_id = min(11, max(0, up.coarse_upos[i]))
@@ -610,14 +802,27 @@ def compute_rule_structural_scores(
                 compat = max(compat, 0.88)
             if (u_id, d_id) in ((4, 7), (7, 4)):
                 compat = max(compat, 0.85)
+            if (
+                i != L - 1
+                and uc != dc
+                and (u_id in FUNCTION_UPOS_IDS or uc in FUNCTION_CHARS or uc in CLASSICAL_NEG_CHARS)
+                and (d_id in FUNCTION_UPOS_IDS or dc in FUNCTION_CHARS or dc in CLASSICAL_NEG_CHARS)
+            ):
+                compat = max(compat, 0.84)
             if dangju_positions and i in dangju_positions and u_id in CONTENT_UPOS_IDS and d_id in CONTENT_UPOS_IDS:
                 compat = max(compat, 0.84)
-            if i in (0, 2) and i + 1 < L:
+            if i == t0_tail3 and tail3_np_vo_split and not (dangju_positions and i in dangju_positions):
+                compat = min(compat, 0.22)
+            elif i in ((0, 2, 3) if L == 5 else (0, 2, 5)) and i + 1 < L:
                 u_next = min(11, max(0, up.coarse_upos[i + 1]))
                 d_next = min(11, max(0, down.coarse_upos[i + 1]))
-                if u_next in (0, 1) and d_next in (0, 1) and u_id in (0, 1, 3) and d_id in (0, 1, 3):
+                is_tail2_slot = (L == 5 and i == 3) or (L == 7 and i == 5)
+                tail2_paired = not is_tail2_slot or (
+                    up.coarse_upos[i - 1] in (2, 4, 7, 8) and down.coarse_upos[i - 1] in (2, 4, 7, 8)
+                )
+                if tail2_paired and u_next in (0, 1) and d_next in (0, 1) and u_id in (0, 1, 3) and d_id in (0, 1, 3):
                     compat = max(compat, 0.88)
-                elif not (dangju_positions and i in dangju_positions) and (
+                elif i in (0, 2) and not (dangju_positions and i in dangju_positions) and (
                     (u_id == 3 and u_next in (0, 1) and d_id == 2)
                     or (d_id == 3 and d_next in (0, 1) and u_id == 2)
                 ):
@@ -625,6 +830,7 @@ def compute_rule_structural_scores(
             if (
                 L == 7
                 and i == 4
+                and not tail3_np_vo_split
                 and up.rhythm_id == 8
                 and down.rhythm_id == 8
                 and min(11, max(0, up.coarse_upos[6])) in (0, 1)
@@ -635,8 +841,8 @@ def compute_rule_structural_scores(
                 compat = max(compat, 0.86)
         upos_acc += pos_w[i] * compat
 
-        u_func = u_id in FUNCTION_UPOS_IDS or uc in FUNCTION_CHARS
-        d_func = d_id in FUNCTION_UPOS_IDS or dc in FUNCTION_CHARS
+        u_func = u_id in FUNCTION_UPOS_IDS or uc in FUNCTION_CHARS or (i != L - 1 and uc in CLASSICAL_NEG_CHARS)
+        d_func = d_id in FUNCTION_UPOS_IDS or dc in FUNCTION_CHARS or (i != L - 1 and dc in CLASSICAL_NEG_CHARS)
         is_lead_pair = (u_id, d_id) in ((4, 7), (7, 4))
         if (u_func and d_func or is_lead_pair) and not (i == L - 1 and (u_tail_part != d_tail_part)):
             sem_acc += 0.65 * pos_w[i]
@@ -667,7 +873,9 @@ def compute_rule_structural_scores(
         elif compat >= 0.85 and u_id in (2, 3):
             sem_acc += pos_w[i] * 0.45
 
-    if up.rhythm_id == down.rhythm_id:
+    if tail3_np_vo_split:
+        rhythm_bonus = 0.45
+    elif up.rhythm_id == down.rhythm_id:
         rhythm_bonus = 1.0
     elif (L == 5 and up.rhythm_id in (0, 1) and down.rhythm_id in (0, 1)) or (
         L == 7 and up.rhythm_id in (7, 8, 9) and down.rhythm_id in (7, 8, 9)
@@ -750,7 +958,7 @@ def _build_char_grid(
         if is_wq_pos:
             u_st = _get_static_char_sem_mask(up.text_trad[i])
             d_st = _get_static_char_sem_mask(down.text_trad[i])
-            shared_st = (u_disp_mask | u_st) & (d_disp_mask | d_st) & 0x3FFF
+            shared_st = (u_disp_mask | u_st) & (d_disp_mask | d_st) & _NON_ACTION_SEM_MASK
             if shared_st != 0:
                 u_disp_mask = shared_st
                 d_disp_mask = shared_st
@@ -976,22 +1184,45 @@ class CoupletScorer:
             up_view.coarse_upos,
             down_view.coarse_upos,
         )
+        has_homophone_borrow = _has_homophone_or_cross_domain_borrow(
+            self.borrow_dict,
+            u_txt[:L_pair],
+            d_txt[:L_pair],
+            up_view.sem_masks,
+            down_view.sem_masks,
+            borrow_hits,
+        )
 
         pre_topo_valid, pre_topo_pos = evaluate_intra_topology(u_txt[:L_pair], d_txt[:L_pair])
         u_c_grps = content_rep_groups(u_txt[:L_pair])
         d_c_grps = content_rep_groups(d_txt[:L_pair])
         has_unmatched_rep = bool(not pre_topo_valid and (u_c_grps or d_c_grps))
-        non_exempt_same = sum(
-            1
+        same_collision_indices = [
+            idx_i
             for idx_i in range(L_pair)
             if u_txt[idx_i] == d_txt[idx_i] and u_txt[idx_i] not in SAME_POS_EXEMPT_PARTICLES
-        )
+        ]
+        non_exempt_same = len(same_collision_indices)
 
-        # Pre-detect symmetric `當句對` so self-paired slots get relaxed cross-line UPOS alignment
-        u_sp = detect_line_self_pair(u_txt[:L_pair], u_upos, u_sems, kb=self.kb)
-        d_sp = detect_line_self_pair(d_txt[:L_pair], d_upos, d_sems, kb=self.kb)
+        # Pre-detect strict single-source-of-truth symmetric `當句對`
+        u_sp = detect_line_self_pair(
+            u_txt[:L_pair], u_upos, u_sems, kb=self.kb, word_spans=up_view.word_spans, func_mask=up_view.func_mask
+        )
+        d_sp = detect_line_self_pair(
+            d_txt[:L_pair], d_upos, d_sems, kb=self.kb, word_spans=down_view.word_spans, func_mask=down_view.func_mask
+        )
         dangju_pre, dangju_pos_pre = evaluate_pair_dangju(
             u_sp, d_sp, has_unmatched_repeat=bool(has_unmatched_rep or non_exempt_same > 0)
+        )
+        u_sp_slot = str(u_sp.get("slot_type", "none"))
+        d_sp_slot = str(d_sp.get("slot_type", "none"))
+        is_cross_slot_dangju = bool(
+            dangju_pre and u_sp_slot in (SELF_PAIR_SLOT_CROSS_2_5, SELF_PAIR_SLOT_CROSS_0_3)
+        )
+        has_unmatched_cross_self_pair = bool(
+            not dangju_pre
+            and (u_sp_slot in (SELF_PAIR_SLOT_CROSS_2_5, SELF_PAIR_SLOT_CROSS_0_3))
+            != (d_sp_slot in (SELF_PAIR_SLOT_CROSS_2_5, SELF_PAIR_SLOT_CROSS_0_3))
         )
 
         rule_syn, rule_sem = compute_rule_structural_scores(
@@ -1006,8 +1237,10 @@ class CoupletScorer:
             "down" if candidate_role == "up" else ("up" if candidate_role == "down" else "pair")
         )
 
-        # Hard 2-char Verb-Object (`對酒`, `開窗`) vs Modifier-Noun (`白雲`, `眾船`) construct split
-        construct_mismatch = False
+        # Hard phrase-construction splits:
+        #   a) Front/waist 2-char Verb-Object (`對酒`, `開窗`) vs Modifier-Noun (`白雲`, `眾船`);
+        #   b) Tail 3-char attributive NP (`舊湖海 [ADJ+NOUN+NOUN]`) vs `1+2` verbal/prep lead (`困路岐/葬洛陽`).
+        front_construct_mismatch = False
         if L_pair in (5, 7) and not borrow_hits and not dangju_pre:
             check_slots = (0,) if L_pair == 5 else (0, 2)
             for sl in check_slots:
@@ -1023,7 +1256,15 @@ class CoupletScorer:
                     u_is_np = u_c0 in (0, 1, 3, 5)
                     d_is_np = d_c0 in (0, 1, 3, 5)
                     if (u_is_vo and d_is_np) or (d_is_vo and u_is_np):
-                        construct_mismatch = True
+                        front_construct_mismatch = True
+
+        tail3_construct_mismatch = (
+            not dangju_pre
+            and not (pre_topo_pos and (L_pair - 3) in pre_topo_pos)
+            and _is_tail3_attributive_np_vs_lead_vo(up_view, down_view)
+        )
+        construct_mismatch = front_construct_mismatch or tail3_construct_mismatch
+        lianmian_mismatch = _has_lianmian_construct_mismatch(up_view, down_view)
 
         pos_upos_details, tail_upos_compat, u_tail_part, d_tail_part = _compute_position_upos_details(
             up_view,
@@ -1045,20 +1286,116 @@ class CoupletScorer:
             topo_positions=pre_topo_pos,
             dangju_active=dangju_pre,
         )
+        if lianmian_mismatch:
+            gongdui_phrase_mismatch = True
+
+        # Guard a: Standalone single-char VO object head noun macro-domain clash (`如-雪 [Nature]` vs `去-家 / 有-人 / 傍-牆`)
+        vo_obj_macro_clashes = 0
+        for i_obj in range(1, L_pair):
+            if (borrow_hits and i_obj in borrow_hits) or (pre_topo_pos and i_obj in pre_topo_pos) or (
+                dangju_pos_pre and i_obj in dangju_pos_pre
+            ):
+                continue
+            if (
+                u_upos[i_obj - 1] == 2
+                and d_upos[i_obj - 1] == 2
+                and u_upos[i_obj] in (0, 1)
+                and d_upos[i_obj] in (0, 1)
+                and (i_obj + 1 == L_pair or (u_upos[i_obj + 1] not in (0, 1) and d_upos[i_obj + 1] not in (0, 1)))
+            ):
+                us_o, ds_o = int(u_sems[i_obj]) & _NON_ACTION_SEM_MASK, int(d_sems[i_obj]) & _NON_ACTION_SEM_MASK
+                if us_o != 0 and ds_o != 0 and not _share_macro_domain(us_o, ds_o):
+                    vo_obj_macro_clashes += 1
+        if vo_obj_macro_clashes > 0 and not dangju_pre:
+            nominal_gongdui_ok = False
+
+        # Guard b: Fixed human title compound at `[0:2]` (`使君/先生/將軍`) vs non-human flora/fauna/scenery (`燕子/細草/斷樹`)
+        human_title_scenery_clash = False
+        if L_pair in (5, 7) and not borrow_hits and not dangju_pre:
+            u_w02, d_w02 = u_txt[0:2], d_txt[0:2]
+            u_is_ht = u_w02 in _FIXED_CLASSICAL_NOUN_COMPOUNDS
+            d_is_ht = d_w02 in _FIXED_CLASSICAL_NOUN_COMPOUNDS
+            if u_is_ht != d_is_ht:
+                opp_w02 = d_w02 if u_is_ht else u_w02
+                opp_s0 = int(d_sems[0] if u_is_ht else u_sems[0])
+                opp_s1 = int(d_sems[1] if u_is_ht else u_sems[1])
+                opp_has_human = ((opp_s0 & _HUMAN_DOMAIN_MASK) != 0) or (
+                    (opp_s1 & _HUMAN_DOMAIN_MASK) != 0 and opp_w02[1] != "子"
+                )
+                if not opp_has_human:
+                    human_title_scenery_clash = True
+                    nominal_gongdui_ok = False
 
         u_hist_prop46 = L_pair == 7 and len(u_txt) >= 7 and u_txt[4:6] in self.borrow_dict.proper_fixes
         d_hist_prop46 = L_pair == 7 and len(d_txt) >= 7 and d_txt[4:6] in self.borrow_dict.proper_fixes
         strict_2221_isomorphic = False
-        subtype_syn_scale = 0.80 if construct_mismatch else 1.0
-        subtype_sem_scale = 0.85 if construct_mismatch else 1.0
+        if front_construct_mismatch and tail3_construct_mismatch:
+            subtype_syn_scale, subtype_sem_scale = 0.72, 0.76
+        elif tail3_construct_mismatch:
+            subtype_syn_scale, subtype_sem_scale = 0.80, 0.85
+        elif front_construct_mismatch:
+            subtype_syn_scale, subtype_sem_scale = 0.80, 0.85
+        else:
+            subtype_syn_scale, subtype_sem_scale = 1.0, 1.0
+
+        if lianmian_mismatch:
+            subtype_syn_scale *= 0.88
+            subtype_sem_scale *= 0.90
+
+        if has_unmatched_cross_self_pair:
+            subtype_syn_scale *= 0.88
+            subtype_sem_scale *= 0.86
+
+        if vo_obj_macro_clashes > 0 and not dangju_pre:
+            subtype_sem_scale *= 0.88 ** min(2, vo_obj_macro_clashes)
+
+        if human_title_scenery_clash:
+            subtype_sem_scale *= 0.82
 
         if tail_part_mismatch:
             subtype_syn_scale *= 0.72
             subtype_sem_scale *= 0.75
 
+        has_correlative_flow = any(
+            (a in u_txt and b in d_txt) for a, b in LIUSHUI_CORRELATIVE_PAIRS
+        )
+        if eff_broad_cnt > 0 and not dangju_pre and not has_correlative_flow and not borrow_hits:
+            subtype_syn_scale *= 0.96 ** min(2, eff_broad_cnt)
+
+        mod_cross_upos_cnt = sum(
+            1
+            for sl_m in ((0, 2, 3) if L_pair == 5 else (0, 2, 5))
+            if sl_m + 1 < L_pair
+            and pos_upos_details[sl_m].level == "exact"
+            and u_upos[sl_m] != d_upos[sl_m]
+            and not ({u_upos[sl_m], d_upos[sl_m]} <= {0, 1})
+            and not (borrow_hits and sl_m in borrow_hits)
+            and not (pre_topo_pos and sl_m in pre_topo_pos)
+        )
+        if mod_cross_upos_cnt > 0 and not dangju_pre:
+            subtype_syn_scale *= 0.97 ** min(2, mod_cross_upos_cnt)
+
+        has_single_content_same_isomorphic = bool(
+            non_exempt_same == 1
+            and u_txt[same_collision_indices[0]] not in FUNCTION_CHARS
+            and u_txt[same_collision_indices[0]] not in CLASSICAL_NEG_CHARS
+            and upos_mismatch_cnt == 0
+            and not construct_mismatch
+            and not gongdui_phrase_mismatch
+            and not tail_part_mismatch
+            and not has_unmatched_rep
+            and up_view.rhythm_id == down_view.rhythm_id
+            and rule_syn >= 0.88
+            and rule_sem >= 0.80
+        )
+
         if non_exempt_same > 0:
-            subtype_syn_scale *= 0.86 ** non_exempt_same
-            subtype_sem_scale *= 0.90 ** non_exempt_same
+            if has_single_content_same_isomorphic:
+                subtype_syn_scale *= 0.97
+                subtype_sem_scale *= 0.98
+            else:
+                subtype_syn_scale *= 0.86 ** non_exempt_same
+                subtype_sem_scale *= 0.90 ** non_exempt_same
 
         if not pre_topo_pos and (u_c_grps or d_c_grps):
             u_e = {(a, b) for g in u_c_grps for ia, a in enumerate(g) for b in g[ia + 1 :]}
@@ -1144,9 +1481,6 @@ class CoupletScorer:
                 for i in range(L_pair)
             )
         )
-        has_correlative_flow = any(
-            (a in u_txt and b in d_txt) for a, b in LIUSHUI_CORRELATIVE_PAIRS
-        )
         is_exact_phrase_isomorphic = bool(
             upos_mismatch_cnt == 0
             and eff_broad_cnt == 0
@@ -1179,11 +1513,11 @@ class CoupletScorer:
                 s_syn = (0.55 * m_syn + 0.45 * rule_syn) * subtype_syn_scale * mis_syn_scale
                 s_sem = (0.60 * m_sem + 0.40 * rule_sem) * subtype_sem_scale * mis_sem_scale
                 if dangju_pre and upos_mismatch_cnt <= 2:
-                    s_syn = min(1.0, s_syn + 0.05)
-                    s_sem = min(1.0, s_sem + 0.04)
-            elif has_cross_repeat_only and upos_mismatch_cnt <= 1:
-                # Issue #8 Bug 6: Prevent Cross-Encoder duplicate-attention collapse (`m_syn=0.43` on `撥草瞻風尋劍客`);
-                # let structural scores reflect true grammatical isomorphism while `delta=0.03` penalizes the repeat once!
+                    s_syn = min(1.0, s_syn + (0.07 if is_cross_slot_dangju else 0.05))
+                    s_sem = min(1.0, s_sem + (0.06 if is_cross_slot_dangju else 0.04))
+            elif (has_cross_repeat_only and upos_mismatch_cnt <= 1) or has_single_content_same_isomorphic:
+                # Prevent Cross-Encoder duplicate-attention triple-collapse on otherwise isomorphic couplets
+                # (`撥草瞻風尋劍客`, `禪老家風古少林`) while explicit `subtype_*_scale` & `delta` penalize the repeat!
                 base_syn = max(0.85 * m_syn + 0.15 * rule_syn, 0.20 * m_syn + 0.80 * rule_syn)
                 base_sem = max(0.85 * m_sem + 0.15 * rule_sem, 0.20 * m_sem + 0.80 * rule_sem)
                 if is_exact_phrase_isomorphic:
@@ -1195,7 +1529,7 @@ class CoupletScorer:
                 # Issue #7 §4: Correlative `流水對` (e.g. `欲窮千里目 / 更上一層樓`) with clean syntax
                 s_syn = max(m_syn, rule_syn, 0.90) * min(1.0, subtype_syn_scale)
                 s_sem = max(m_sem, rule_sem, 0.84) * min(1.0, subtype_sem_scale)
-            elif borrow_hits or has_antonym_anchor:
+            elif has_antonym_anchor and not construct_mismatch:
                 s_syn = max(m_syn, rule_syn) * min(1.0, subtype_syn_scale)
                 s_sem = max(m_sem, rule_sem) * min(1.0, subtype_sem_scale)
             elif is_exact_phrase_isomorphic and rule_sem >= 0.65:
@@ -1207,15 +1541,28 @@ class CoupletScorer:
             else:
                 s_syn = (0.85 * m_syn + 0.15 * rule_syn) * subtype_syn_scale
                 s_sem = (0.85 * m_sem + 0.15 * rule_sem) * subtype_sem_scale
-                if dangju_pre and upos_mismatch_cnt <= 1:
-                    s_syn = min(1.0, max(s_syn, 0.50 * m_syn + 0.50 * rule_syn) + 0.02)
-                    s_sem = min(1.0, max(s_sem, 0.50 * m_sem + 0.50 * rule_sem) + 0.02)
+
+            # Explicit symmetric `當句對` structural affinity bonus (Issue #10 Bug 1)
+            if dangju_pre and upos_mismatch_cnt <= 1:
+                if is_cross_slot_dangju:
+                    s_syn = min(1.0, max(s_syn, (0.45 * m_syn + 0.55 * rule_syn) * subtype_syn_scale) + 0.06)
+                    s_sem = min(1.0, max(s_sem, (0.45 * m_sem + 0.55 * rule_sem) * subtype_sem_scale) + 0.06)
+                elif u_sp_slot == SELF_PAIR_SLOT_HEAD_0_2:
+                    s_syn = min(1.0, max(s_syn, (0.50 * m_syn + 0.50 * rule_syn) * subtype_syn_scale) + 0.03)
+                    s_sem = min(1.0, max(s_sem, (0.50 * m_sem + 0.50 * rule_sem) * subtype_sem_scale) + 0.03)
         else:
             s_syn = rule_syn * subtype_syn_scale * min(1.0, mis_syn_scale + (0.08 if upos_mismatch_cnt >= 2 else 0.0))
             s_sem = rule_sem * subtype_sem_scale * min(1.0, mis_sem_scale + (0.06 if upos_mismatch_cnt >= 2 else 0.0))
             if has_correlative_flow and upos_mismatch_cnt == 0 and non_exempt_same == 0:
                 s_syn = max(s_syn, 0.88)
                 s_sem = max(s_sem, 0.84)
+            if dangju_pre and upos_mismatch_cnt <= 1:
+                dj_add = 0.05 if is_cross_slot_dangju else 0.03
+                s_syn = min(1.0, s_syn + dj_add)
+                s_sem = min(1.0, s_sem + dj_add)
+
+        if not tier_info.tail_tone_valid:
+            s_syn *= 0.82
 
         rel = analyze_couplet_relations(
             up_text=u_txt,
@@ -1248,6 +1595,8 @@ class CoupletScorer:
             tail_upos_compat=tail_upos_compat,
             up_tail_is_part=u_tail_part,
             down_tail_is_part=d_tail_part,
+            has_homophone_borrow=has_homophone_borrow,
+            tail_tone_valid=tier_info.tail_tone_valid,
         )
 
         if STYLE_WUQING in rel.styles and rel.wuqing_static_positions:

@@ -1588,6 +1588,130 @@ async def test_real_fullstack_engine_anchors_when_available() -> None:
         assert [g["upos_match_label_trad"] for g in c_lvjian["char_grid"]] == [
             g["upos_match_label_trad"] for g in ex_bieyi["char_grid"]
         ]
+
+        # Regression H (v0.5.0 Issue #10 & #11 Black-Box API Verification in Full `C=40` AND Quickstart `C=0` Modes):
+        async def _assert_v050_blackbox_cases(active_client: Any, active_eng: CentoEngine, mode_label: str) -> None:
+            active_eng.search_cache.clear()
+            active_eng.profile_cache.clear()
+
+            # 1) Bug 5: `GET /api/explain?up=山光悅鳥性&down=潭影空人心` -> `工對`
+            ex_sg = await (
+                await active_client.get("/api/explain", query_string={"up": "山光悅鳥性", "down": "潭影空人心"})
+            ).get_json()
+            assert "工对" in ex_sg["styles"] and "工對" in ex_sg["styles_trad"], f"[{mode_label}] 山光悅鳥性 lost 工對"
+
+            # 2) Bug 1: `POST /api/search {"query": "何人左手作右字"}`
+            r_hr = await active_client.post("/api/search", json={"query": "何人左手作右字"})
+            ev_hr = _parse_sse_body(await r_hr.get_data())
+            assert ev_hr[0][1]["self_pair"]["active"] is True
+            assert ev_hr[0][1]["self_pair"].get("slot_type") == "cross_2_5"
+            cross_hr = [c for c in ev_hr[2][1]["candidates"] if not c["is_same_poem"]]
+            hr_by_txt = {c["text_trad"]: c for c in cross_hr}
+
+            for bad_sp in ("先師當年末後句", "六一先生入後碑", "繫肘方書識是非", "曾讀前書笑古今"):
+                if bad_sp in hr_by_txt:
+                    assert "当句对" not in hr_by_txt[bad_sp]["styles"], f"[{mode_label}] {bad_sp} got false 當句對"
+
+            ex_xizhou = await (
+                await active_client.get("/api/explain", query_string={"up": "何人左手作右字", "down": "繫肘方書識是非"})
+            ).get_json()
+            assert "当句对" not in ex_xizhou["styles"]
+            xizhou_score = (
+                float(hr_by_txt["繫肘方書識是非"]["total_score"])
+                if "繫肘方書識是非" in hr_by_txt
+                else float(ex_xizhou["total_score"])
+            )
+            for true_sp in ("無騎北將服南官", "不見前賢畏後生", "莫似北客歌南風"):
+                assert true_sp in hr_by_txt, f"[{mode_label}] {true_sp} not recalled for 何人左手作右字"
+                assert "当句对" in hr_by_txt[true_sp]["styles"], f"[{mode_label}] {true_sp} missing 當句對"
+                assert float(hr_by_txt[true_sp]["total_score"]) > xizhou_score, (
+                    f"[{mode_label}] {true_sp} ({hr_by_txt[true_sp]['total_score']}) <= 繫肘 ({xizhou_score})"
+                )
+
+            # 3) Bug 2: `POST /api/search {"query": "使君家世旧湖海"}`
+            r_sj = await active_client.post("/api/search", json={"query": "使君家世旧湖海"})
+            ev_sj = _parse_sse_body(await r_sj.get_data())
+            assert ev_sj[0][1]["segments"] == ["2-2-3"], f"[{mode_label}] segments={ev_sj[0][1]['segments']}"
+            cross_sj = [c for c in ev_sj[2][1]["candidates"] if not c["is_same_poem"]]
+            sj_by_txt = {c["text_trad"]: c for c in cross_sj}
+            if "白首儒生困路岐" in sj_by_txt:
+                assert "工对" not in sj_by_txt["白首儒生困路岐"]["styles"]
+            ex_bs = await (
+                await active_client.get("/api/explain", query_string={"up": "使君家世舊湖海", "down": "白首儒生困路岐"})
+            ).get_json()
+            assert "工对" not in ex_bs["styles"] and "宽对" in ex_bs["styles"]
+            top5_sj_attr = [
+                c
+                for c in cross_sj[:5]
+                if c["char_grid"][4]["down_upos"] in ("ADJ", "NOUN", "PROPN")
+                and c["char_grid"][5]["down_upos"] in ("NOUN", "PROPN")
+                and c["char_grid"][6]["down_upos"] in ("NOUN", "PROPN")
+            ]
+            assert len(top5_sj_attr) >= 1, (
+                f"[{mode_label}] No true 2-2-3 attributive NP in Top-5: {[c['text_trad'] for c in cross_sj[:5]]}"
+            )
+
+            # 4) Bug 3: `砌下落梅如雪乱 -> 檻前輕浪帶鷗來` in Top-5 & `尋章摘句老鵰蟲 -> 撥草瞻風尋劍客` in Top-100
+            r_qx = await active_client.post("/api/search", json={"query": "砌下落梅如雪乱"})
+            ev_qx = _parse_sse_body(await r_qx.get_data())
+            ruxue_word = next(w for w in ev_qx[0][1]["words"] if w["text_trad"] == "如雪")
+            assert ruxue_word["upos"] == "VERB" and ruxue_word["structure_trad"] == "動賓"
+            cross_qx = [c for c in ev_qx[2][1]["candidates"] if not c["is_same_poem"]]
+            top5_qx_texts = [c["text_trad"] for c in cross_qx[:5]]
+            assert "檻前輕浪帶鷗來" in top5_qx_texts, f"[{mode_label}] Top-5 missed 檻前輕浪帶鷗來: {top5_qx_texts}"
+            jq_card = next(c for c in cross_qx[:5] if c["text_trad"] == "檻前輕浪帶鷗來")
+            active_eng.search_cache.clear()
+            active_eng.profile_cache.clear()
+            ex_jq = await (
+                await active_client.get("/api/explain", query_string={"up": "砌下落梅如雪亂", "down": "檻前輕浪帶鷗來"})
+            ).get_json()
+            assert abs(float(jq_card["total_score"]) - float(ex_jq["total_score"])) < 1e-4
+            assert jq_card["styles"] == ex_jq["styles"]
+
+            r_xz = await active_client.post("/api/search", json={"query": "尋章摘句老鵰蟲"})
+            ev_xz = _parse_sse_body(await r_xz.get_data())
+            cross_xz_texts = [c["text_trad"] for c in ev_xz[2][1]["candidates"] if not c["is_same_poem"]]
+            assert "撥草瞻風尋劍客" in cross_xz_texts, f"[{mode_label}] Top-100 missed 撥草瞻風尋劍客"
+
+            # 5) Bug 4: `POST /api/search {"query": "邂逅孤豚笑肥牛"}`
+            r_xh = await active_client.post("/api/search", json={"query": "邂逅孤豚笑肥牛"})
+            ev_xh = _parse_sse_body(await r_xh.get_data())
+            p_xh = ev_xh[0][1]
+            assert [p_xh["chars"][0]["upos"], p_xh["chars"][1]["upos"]] == ["VERB", "VERB"]
+            assert p_xh["words"][0]["structure_trad"] == "聯綿"
+            assert p_xh["words"][0]["structure_simp"] == "联绵"
+            assert "天文" not in p_xh["chars"][6]["sem_classes"]
+            cross_xh = [c for c in ev_xh[2][1]["candidates"] if not c["is_same_poem"]]
+            assert cross_xh[0]["text_trad"] != "行看勁氣噓長虹", f"[{mode_label}] 行看勁氣噓長虹 ranked #1!"
+            xh_by_txt = {c["text_trad"]: c for c in cross_xh}
+            if "已凝重露資清氣" in xh_by_txt:
+                assert "工对" not in xh_by_txt["已凝重露資清氣"]["styles"]
+            ex_yn = await (
+                await active_client.get("/api/explain", query_string={"up": "邂逅孤豚笑肥牛", "down": "已凝重露資清氣"})
+            ).get_json()
+            assert "工对" not in ex_yn["styles"]
+            if "借对" in ex_yn["styles"]:
+                assert "宽对" in ex_yn["styles"]
+
+        await _assert_v050_blackbox_cases(client, eng, "C=40")
+
+        # Close C=40 engine first to stay strictly within `<2.5 GiB` steady-state RSS, then verify `C=0` Quickstart!
+        eng.close()
+        from cento.recall.retriever import TriChannelRetriever
+
+        ret_c0 = TriChannelRetriever(
+            buckets_dir=BUCKETS_DIR,
+            enable_channel_c=False,
+            scanner_workers=2,
+        )
+        eng_c0 = CentoEngine(retriever=ret_c0, allow_missing_reranker=False)
+        try:
+            await eng_c0.warmup()
+            app_c0 = create_app(engine=eng_c0, warmup_on_start=False)
+            client_c0 = app_c0.test_client()
+            await _assert_v050_blackbox_cases(client_c0, eng_c0, "C=0")
+        finally:
+            eng_c0.close()
     finally:
         eng.close()
         close_connections(CORPUS_DB_PATH)
