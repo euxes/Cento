@@ -59,9 +59,12 @@ from cento.constants import (
 )
 from cento.profile.rhyme import normalize_trad_variants
 from cento.profile.upos import (
+    CLASSICAL_LIANMIAN_UPOS,
     ClassicalUposTagger,
     UposTagResult,
+    _find_lianmian_spans,
     detect_prepositional_frame_slots,
+    resolve_lexical_word_spans,
 )
 
 PROFILE_SOURCES_DIR: Path = EXTERNAL_DATA_DIR / "profile_sources"
@@ -90,6 +93,48 @@ _NUMERAL_CHARS: frozenset[str] = frozenset(
 _PRE_VERB_ADVERBS: frozenset[str] = frozenset(
     "正初猶更逾已方欲漸乍新微半自空獨相共皆俱盡悉忽早終常暫永還復又亦尚且漫徒頻屢"
 )
+
+# Word-context disambiguation tables for polysemous astronomy / stem-proper vs secular nouns (Issue #10 Bug 4, #11 §3)
+_NIU_ASTRONOMY_WORDS: frozenset[str] = frozenset(
+    {"牽牛", "牛女", "女牛", "牛斗", "斗牛", "牛宿", "牛星", "牛郎", "牛津", "牛渚"}
+)
+_NIU_PURE_STAR_WORDS: frozenset[str] = frozenset({"牛斗", "斗牛", "牛宿", "牛星"})
+_NIU_SECULAR_PARTNERS: frozenset[str] = frozenset(
+    "肥瘦黃白青黑烏水老小大野耕牧放騎驅鞭叱飯飼養屠椎烹殺買賣土泥石鐵木銅金夔犀犛乳童兒翁"
+    "一雙百千群眾羊馬犢畜豕豚犬雞鵝驢騾角背蹄毛尾皮衣車欄刀喘眠行飲犁"
+)
+_STAR_RIVER_CONTEXT_CHARS: frozenset[str] = frozenset("星宿漢河霄銀鵲織女斗箕參商辰")
+
+_DOU_SECULAR_WORDS: frozenset[str] = frozenset(
+    {
+        "斗酒", "酒斗", "金斗", "玉斗", "銀斗", "銅斗", "鐵斗", "刁斗", "熨斗", "漏斗",
+        "水斗", "米斗", "粟斗", "量斗", "升斗", "斛斗", "斗升", "斗斛", "斗筲", "斗粟",
+        "斗米", "斗水", "斗祿", "斗室", "斗帳", "斗笠", "斗印", "斗大", "市斗",
+    }
+)
+_DOU_ARTIFACT_WORDS: frozenset[str] = frozenset(
+    {
+        "斗酒", "酒斗", "金斗", "玉斗", "銀斗", "銅斗", "鐵斗", "刁斗", "熨斗", "漏斗",
+        "水斗", "斗帳", "斗笠", "斗印",
+    }
+)
+_NV_ASTRONOMY_WORDS: frozenset[str] = frozenset(
+    {"牛女", "女牛", "織女", "女宿", "女星", "須女", "天女", "素女", "青女", "仙女", "神女"}
+)
+_YAN_FAUNA_PARTNERS: frozenset[str] = frozenset(
+    "新歸飛雙乳雛紫白春秋海野沙堂梁巢語啼鶯雀子羽翼尾泥簾幕花柳社故舊孤獨百千掠蹴舞棲宿來去"
+)
+_JIA_ARTIFACT_PARTNERS: frozenset[str] = frozenset(
+    "鐵金銀銅皮犀鱗兵戈冑士馬卒衣裳解棄擐披帶卸捲藏爪指龜"
+)
+_FLORA_CONTEXT_PARTNERS: frozenset[str] = frozenset(
+    "桃梅杏梨花樹枝葉實果園林蹊芳春苦瓜若蘅柳竹松草木紅白青綠紫黃摘採種栽開落"
+)
+_DAOIST_LAO_WORDS: frozenset[str] = frozenset({"莊老", "老莊", "黃老", "老子", "老聃", "老氏", "李老"})
+_ELDER_LAO_WORDS: frozenset[str] = frozenset(
+    {"禪老", "長老", "父老", "野老", "遺老", "故老", "耆老", "國老", "社老", "村老", "溪老", "山老", "詩老", "老人", "老翁", "老夫", "老僧", "老衲"}
+)
+_MONASTIC_CHAN_WORDS: frozenset[str] = frozenset({"禪老", "禪師", "禪僧", "禪客", "禪衲", "禪侶", "禪友", "禪伯", "禪翁"})
 
 # Authoritative classical poetic core sets (<=2 natural classical bits per character)
 _CLOSED_CLASSICAL_SETS: dict[int, str] = {
@@ -692,6 +737,143 @@ class ClassicalSemantics:
             if norm_text[idx_c] == norm_text[idx_c + 1] and norm_text[idx_c] not in FUNCTION_CHARS:
                 out[idx_c] = (out[idx_c] & ~NOMINAL_SEM_MASK) | SEM_BIT_ACTION_STATE
                 out[idx_c + 1] = (out[idx_c + 1] & ~NOMINAL_SEM_MASK) | SEM_BIT_ACTION_STATE
+
+        # Pure Lianmian words: unify character-level semantic masks across the indivisible disyllable
+        attr_sem_keep = (
+            SEM_BIT_COLOR_LIGHT
+            | SEM_BIT_NUMBER_MEAS
+            | SEM_BIT_DIRECTION_LOC
+            | SEM_BIT_SEASON_TIME
+            | SEM_BIT_EMOTION_SENSE
+            | SEM_BIT_ACTION_STATE
+        )
+        for ls, le in _find_lianmian_spans(norm_text):
+            w_lm = norm_text[ls:le]
+            wm_lm = self.word2_masks.get(w_lm, 0)
+            c_lm = coarse_ids[ls]
+            if c_lm == 0:
+                nom_union = (wm_lm & NOMINAL_SEM_MASK) or ((out[ls] | out[ls + 1]) & NOMINAL_SEM_MASK)
+                if w_lm == "須臾":
+                    nom_union = SEM_BIT_SEASON_TIME
+                if nom_union:
+                    out[ls] = out[ls + 1] = nom_union
+            elif c_lm == 2:
+                emo = (wm_lm | out[ls]) & SEM_BIT_EMOTION_SENSE
+                out[ls] = out[ls + 1] = emo | SEM_BIT_ACTION_STATE
+            elif c_lm == 3:
+                uni_adj = ((wm_lm | out[ls] | out[ls + 1]) & attr_sem_keep) | SEM_BIT_ACTION_STATE
+                out[ls] = out[ls + 1] = uni_adj
+
+        # Disyllabic word-context pruning of spurious Astronomy / Stem-Proper bits on secular nouns
+        raw_wspans = upos_res.word_spans if upos_res.word_spans else tuple((i, i + 1) for i in range(L))
+        lex_spans = resolve_lexical_word_spans(L, raw_wspans, coarse_ids)
+        pos_to_word: list[str] = [norm_text[i] for i in range(L)]
+        pos_to_partners: list[set[str]] = [set() for _ in range(L)]
+        for ws, we in lex_spans:
+            if 0 <= ws < we <= L:
+                w_sub = norm_text[ws:we]
+                for k in range(ws, we):
+                    pos_to_word[k] = w_sub
+                    pos_to_partners[k] = {norm_text[j] for j in range(ws, we) if j != k}
+
+        has_star_river_ctx = any(( norm_text[k] in _STAR_RIVER_CONTEXT_CHARS and k != idx_n ) for idx_n in (-1,) for k in range(L))
+
+        for pos in range(L):
+            m = out[pos]
+            if m == 0:
+                continue
+            ch = norm_text[pos]
+            c_id = coarse_ids[pos]
+            w_cur = pos_to_word[pos]
+            partners = pos_to_partners[pos]
+            left_bi = norm_text[pos - 1 : pos + 1] if pos > 0 else ""
+            right_bi = norm_text[pos : pos + 2] if pos + 1 < L else ""
+
+            if w_cur == "司馬" and c_id == 0:
+                out[pos] = SEM_BIT_HUMAN_BODY | SEM_BIT_LIT_OFFICE
+                continue
+            if ch == "騎" and c_id == 0:
+                out[pos] = SEM_BIT_FAUNA | SEM_BIT_HUMAN_BODY
+                continue
+            if ch == "禪" and (w_cur in _MONASTIC_CHAN_WORDS or left_bi in _MONASTIC_CHAN_WORDS or right_bi in _MONASTIC_CHAN_WORDS):
+                out[pos] = SEM_BIT_HUMAN_BODY | SEM_BIT_LIT_OFFICE
+                continue
+
+            if ch == "牛" and (m & SEM_BIT_ASTRONOMY):
+                in_astro_word = (
+                    w_cur in _NIU_ASTRONOMY_WORDS
+                    or left_bi in _NIU_ASTRONOMY_WORDS
+                    or right_bi in _NIU_ASTRONOMY_WORDS
+                )
+                in_secular_word = bool(partners & _NIU_SECULAR_PARTNERS)
+                other_star_ctx = any(norm_text[k] in _STAR_RIVER_CONTEXT_CHARS for k in range(L) if k != pos)
+                if in_astro_word:
+                    if w_cur in _NIU_PURE_STAR_WORDS or left_bi in _NIU_PURE_STAR_WORDS or right_bi in _NIU_PURE_STAR_WORDS:
+                        m = (m & ~SEM_BIT_FAUNA) | SEM_BIT_ASTRONOMY
+                elif in_secular_word or not other_star_ctx:
+                    m = (m & ~SEM_BIT_ASTRONOMY) | (SEM_BIT_FAUNA if c_id in (0, 1) else 0)
+                out[pos] = m
+
+            elif ch == "斗" and (m & SEM_BIT_ASTRONOMY):
+                preceded_by_num = pos > 0 and (norm_text[pos - 1] in _NUMERAL_CHARS or coarse_ids[pos - 1] == 5)
+                in_secular_dou = preceded_by_num or w_cur in _DOU_SECULAR_WORDS
+                if in_secular_dou:
+                    # Keep astronomy only if `玉斗` is explicitly used as Big Dipper metaphor alongside star/river words
+                    is_yudou_star = (
+                        w_cur == "玉斗"
+                        and not preceded_by_num
+                        and any(norm_text[k] in _STAR_RIVER_CONTEXT_CHARS for k in range(L) if k != pos)
+                    )
+                    if not is_yudou_star:
+                        m = (m & ~SEM_BIT_ASTRONOMY) | SEM_BIT_NUMBER_MEAS
+                        if w_cur in _DOU_ARTIFACT_WORDS:
+                            m |= SEM_BIT_ARTIFACT
+                        out[pos] = m
+
+            elif ch in "馬龍虎" and c_id == 0 and (m & (SEM_BIT_ASTRONOMY | SEM_BIT_STEM_PROPER)):
+                keep_celestial = (
+                    (ch == "馬" and w_cur in ("天馬", "午馬"))
+                    or (
+                        ch in "龍虎"
+                        and w_cur in ("青龍", "蒼龍", "白虎", "寅虎", "辰龍")
+                        and has_star_river_ctx
+                    )
+                )
+                if not keep_celestial:
+                    m = (m & ~(SEM_BIT_ASTRONOMY | SEM_BIT_STEM_PROPER)) | SEM_BIT_FAUNA
+                    out[pos] = m
+
+            elif ch == "女" and (m & SEM_BIT_ASTRONOMY):
+                if not (
+                    w_cur in _NV_ASTRONOMY_WORDS
+                    or left_bi in _NV_ASTRONOMY_WORDS
+                    or right_bi in _NV_ASTRONOMY_WORDS
+                ):
+                    out[pos] = (m & ~SEM_BIT_ASTRONOMY) | (SEM_BIT_HUMAN_BODY if c_id in (0, 1) else 0)
+
+            elif ch == "燕" and c_id == 0 and (m & SEM_BIT_STEM_PROPER):
+                if partners & _YAN_FAUNA_PARTNERS:
+                    out[pos] = (m & ~SEM_BIT_STEM_PROPER) | SEM_BIT_FAUNA
+
+            elif ch == "甲" and c_id == 0 and (m & SEM_BIT_STEM_PROPER):
+                if partners & _JIA_ARTIFACT_PARTNERS:
+                    out[pos] = (m & ~SEM_BIT_STEM_PROPER) | SEM_BIT_ARTIFACT
+
+            elif ch in "李杜" and c_id == 0 and (m & SEM_BIT_STEM_PROPER):
+                if (partners & _FLORA_CONTEXT_PARTNERS) or w_cur in ("杜鵑", "杜宇"):
+                    keep_bit = SEM_BIT_FAUNA if w_cur in ("杜鵑", "杜宇") else SEM_BIT_FLORA
+                    out[pos] = (m & ~SEM_BIT_STEM_PROPER) | keep_bit
+
+            elif ch == "老" and c_id != 1 and (m & SEM_BIT_STEM_PROPER):
+                if not (
+                    w_cur in _DAOIST_LAO_WORDS
+                    or left_bi in _DAOIST_LAO_WORDS
+                    or right_bi in _DAOIST_LAO_WORDS
+                ):
+                    m &= ~SEM_BIT_STEM_PROPER
+                    if c_id == 0 or w_cur in _ELDER_LAO_WORDS or left_bi in _ELDER_LAO_WORDS or right_bi in _ELDER_LAO_WORDS:
+                        m |= SEM_BIT_HUMAN_BODY
+                    out[pos] = m or SEM_BIT_ACTION_STATE
 
         return tuple(int(x) & 0xFFFF for x in out)
 

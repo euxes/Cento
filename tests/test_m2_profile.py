@@ -299,25 +299,26 @@ def test_issue7_rec1_cadence_segments_lexical_words_classifiers_and_self_pair(
     from cento.profile.upos import decode_upos_sequence
 
     valid_structures = {
-        "偏正", "主謂", "動賓", "並列", "動補", "數名", "介賓", "領字", "虛詞", "單字"
+        "偏正", "主謂", "動賓", "並列", "動補", "數名", "介賓", "聯綿", "領字", "虛詞", "單字"
     }
 
-    # 1. All 8 Issue #7 cadence regression lines must resolve to natural 2-2-3 (`2-2-1-2` / `2-2-2-1`) cadences
+    # 1. All 8 Issue #7 cadence regression lines must resolve to natural 2-2-3 (`2-2-1-2` / `2-2-2-1`) cadences;
+    #    when merged `words` form an indivisible 3-char nominal tail (`舊湖海` `[4, 7]`), `segments` prunes `"2-2-1-2"`.
     expected_8 = {
-        "使君家世舊湖海": ("2-2-3", "2-2-1-2"),
-        "何人左手作右字": ("2-2-3", "2-2-1-2"),
-        "花明月暗籠輕霧": ("2-2-3", "2-2-1-2"),
-        "流水落花春去也": ("2-2-3", "2-2-2-1"),
-        "別易會難無可奈": ("2-2-3", "2-2-1-2"),
-        "鴉啼影亂天將暮": ("2-2-3", "2-2-1-2"),
-        "砌下落梅如雪亂": ("2-2-3", "2-2-2-1"),
-        "醉鄉路穩宜頻到": ("2-2-3", "2-2-1-2"),
+        "使君家世舊湖海": ("2-2-1-2", ["2-2-3"]),
+        "何人左手作右字": ("2-2-1-2", ["2-2-3", "2-2-1-2"]),
+        "花明月暗籠輕霧": ("2-2-1-2", ["2-2-3", "2-2-1-2"]),
+        "流水落花春去也": ("2-2-2-1", ["2-2-3", "2-2-2-1"]),
+        "別易會難無可奈": ("2-2-1-2", ["2-2-3", "2-2-1-2"]),
+        "鴉啼影亂天將暮": ("2-2-1-2", ["2-2-3", "2-2-1-2"]),
+        "砌下落梅如雪亂": ("2-2-2-1", ["2-2-3", "2-2-2-1"]),
+        "醉鄉路穩宜頻到": ("2-2-1-2", ["2-2-3", "2-2-1-2"]),
     }
-    for verse, (exp_macro, exp_fine) in expected_8.items():
+    for verse, (exp_fine, exp_segments) in expected_8.items():
         prof = profiler.profile_line(verse)
         sse = prof.to_sse_dict()
         assert prof.rhythm_str == exp_fine, f"{verse}: unexpected rhythm_str={prof.rhythm_str}"
-        assert sse["segments"] == [exp_macro, exp_fine], f"{verse}: unexpected segments={sse['segments']}"
+        assert sse["segments"] == exp_segments, f"{verse}: unexpected segments={sse['segments']}"
         words = sse["words"]
         assert words and words[0]["span"][0] == 0 and words[-1]["span"][1] == 7
         for i_w, w in enumerate(words):
@@ -365,22 +366,201 @@ def test_issue7_rec1_cadence_segments_lexical_words_classifiers_and_self_pair(
     assert p_zy.self_pair["positions"] == [2, 3, 5, 6]
     assert bool(p_zy.self_pair_kind & SELF_PAIR_SLOT_CROSS_TAIL)
 
+    # v0.5.0 (Issue #10 Bug 1): single 2-char lexicalized antonym compounds (`淺深`, `是非`, `古今`)
+    # are NOT intra-line two-beat self-parallelism (`當句自對`)!
     p_qs = profiler.profile_line("一溪寒水淺深清")
-    assert p_qs.self_pair["active"] is True and p_qs.self_pair["kind"] == "antonym"
-    assert p_qs.self_pair["positions"] == [4, 5]
+    assert p_qs.self_pair["active"] is False and p_qs.self_pair["slot_type"] == "none"
+    assert p_qs.self_pair_kind == SELF_PAIR_NONE
 
     for par_line in ("雲黯天低樹", "鴉啼影亂天將暮", "流水落花春去也", "履堅抱節有誰如"):
         p_par = profiler.profile_line(par_line)
         assert p_par.self_pair["active"] is True and p_par.self_pair["kind"] == "parallel", par_line
+        assert p_par.self_pair["slot_type"] == "head_0_2"
         assert (p_par.self_pair_kind & 0x03) == SELF_PAIR_PARALLEL
         assert bool(p_par.self_pair_kind & SELF_PAIR_SLOT_HEAD4)
 
     for non_sp_line in ("使君家世舊湖海", "砌下落梅如雪亂", "醉鄉路穩宜頻到"):
         p_non = profiler.profile_line(non_sp_line)
         assert p_non.self_pair["active"] is False and p_non.self_pair["kind"] == "none", non_sp_line
+        assert p_non.self_pair["slot_type"] == "none"
         assert p_non.self_pair_kind == SELF_PAIR_NONE
 
-    # Character repetition `烟淡烟濃` in head-4 MUST NOT set `SELF_PAIR_SLOT_HEAD4` (guarded for `未應重字`)
+    # Character repetition `烟淡烟濃` in head-4 MUST NOT set `SELF_PAIR_SLOT_HEAD4` (guarded for `未應重字`),
+    # and internal compound `遠近` MUST NOT trigger false self_pair!
     p_yd = profiler.profile_line("烟淡烟濃遠近秋")
-    assert not bool(p_yd.self_pair_kind & SELF_PAIR_SLOT_HEAD4)
+    assert p_yd.self_pair_kind == SELF_PAIR_NONE and p_yd.self_pair["active"] is False
     assert p_yd.intra_topo_id > 0
+
+
+def test_v050_lianmian_simile_segment_bounds_context_sem_and_strict_self_pair(
+    profiler: LineProfiler,
+) -> None:
+    """Issue #10/#11/#12 regressions: Lianmian locks, `騎` homograph, simile verbs, segment bounds, sem pruning & strict `self_pair`."""
+    from cento.constants import (
+        SEM_BIT_ARTIFACT,
+        SEM_BIT_FAUNA,
+        SEM_BIT_FLORA,
+        SEM_BIT_HUMAN_BODY,
+        SEM_BIT_NUMBER_MEAS,
+        SEM_BIT_STEM_PROPER,
+    )
+    from cento.profile import (
+        SELF_PAIR_ANTONYM,
+        SELF_PAIR_NONE,
+        SELF_PAIR_SLOT_CROSS_TAIL,
+        SELF_PAIR_SLOT_HEAD4,
+        detect_self_pair,
+    )
+    from cento.profile.upos import decode_upos_sequence
+
+    # 1. Lianmian words (`聯綿`): unified word-internal `coarse_upos` + indivisible span + `structure_trad=="聯綿"`
+    p_xh = profiler.profile_line("邂逅孤豚笑肥牛")
+    assert [c.upos for c in p_xh.chars[:2]] == ["VERB", "VERB"]
+    assert p_xh.words[0]["text_trad"] == "邂逅"
+    assert p_xh.words[0]["upos"] == "VERB"
+    assert p_xh.words[0]["structure_trad"] == "聯綿"
+    assert p_xh.words[0]["structure_simp"] == "联绵"
+
+    p_pp = profiler.profile_line("忽聞水上琵琶聲")
+    assert [c.upos for c in p_pp.chars[4:6]] == ["NOUN", "NOUN"]
+    assert p_pp.words[2]["text_trad"] == "琵琶"
+    assert p_pp.words[2]["structure_trad"] == "聯綿"
+
+    for lm_line, (s_idx, e_idx), exp_upos in (
+        ("逍遙天地間", (0, 2), "ADJ"),
+        ("徘徊月明下", (0, 2), "VERB"),
+        ("須臾成白首", (0, 2), "NOUN"),
+        ("鞦韆院落夜沉沉", (0, 2), "NOUN"),
+    ):
+        p_lm = profiler.profile_line(lm_line)
+        assert [c.upos for c in p_lm.chars[s_idx:e_idx]] == [exp_upos, exp_upos], lm_line
+        assert p_lm.words[0]["structure_trad"] == "聯綿"
+
+    # Raw `B-/I-` locked compound internal `coarse_upos` unification + `騎` noun/verb disambiguation
+    id2l = profiler.upos_tagger.id2label
+    b_noun_id = next(k for k, v in id2l.items() if v == "B-NOUN")
+    i_propn_id = next(k for k, v in id2l.items() if v.startswith("I-PROPN"))
+    verb_id = next(k for k, v in id2l.items() if v == "VERB")
+    noun_id = next(k for k, v in id2l.items() if v == "NOUN")
+    dec_bi = decode_upos_sequence("閶闔開黃道", [b_noun_id, i_propn_id, verb_id, noun_id, noun_id], id2l)
+    assert dec_bi.coarse_upos[0] == dec_bi.coarse_upos[1] == 1
+
+    p_wq = profiler.profile_line("無騎北將服南官")
+    assert p_wq.chars[0].upos == "VERB" and p_wq.chars[1].upos == "NOUN"
+    assert p_wq.words[0]["text_trad"] == "無騎"
+    assert p_wq.words[0]["upos"] == "VERB" and p_wq.words[0]["structure_trad"] == "動賓"
+    assert (p_wq.chars[1].sem_mask & (SEM_BIT_FAUNA | SEM_BIT_HUMAN_BODY)) != 0
+
+    p_tq = profiler.profile_line("鐵騎突出刀槍鳴")
+    assert [c.upos for c in p_tq.chars[:2]] == ["NOUN", "NOUN"]
+    assert p_tq.words[0]["structure_trad"] == "偏正"
+
+    p_qm = profiler.profile_line("岸傍騎馬郎")
+    assert p_qm.chars[2].upos == "VERB" and p_qm.chars[3].upos == "NOUN"
+
+    # Expanded `_FIXED_CLASSICAL_NOUN_COMPOUNDS`
+    for fixed_line in ("先師當年末後句", "熊耳宗師葬洛陽", "故人西辭黃鶴樓", "君子淡如水"):
+        p_fx = profiler.profile_line(fixed_line)
+        target_w = next(
+            w for w in p_fx.words if w["text_trad"] in {"先師", "宗師", "故人", "君子"}
+        )
+        assert target_w["upos"] == "NOUN" and target_w["structure_trad"] == "偏正"
+
+    # 2. Simile verbs (`如/似/若/猶` + object -> `VERB / 動賓`, never `ADP / 介賓`)
+    for sim_line, sim_word in (
+        ("砌下落梅如雪亂", "如雪"),
+        ("浮雲似雪飛", "似雪"),
+        ("浮生若雲浮", "若雲"),
+        ("孔子嘆猶龍", "猶龍"),
+    ):
+        p_sim = profiler.profile_line(sim_line)
+        w_sim = next(w for w in p_sim.words if w["text_trad"] == sim_word)
+        assert w_sim["upos"] == "VERB" and w_sim["structure_trad"] == "動賓", (sim_line, w_sim)
+
+    # 3. Hard word-boundary constraint on multi-candidate `segments`
+    p_sj = profiler.profile_line("使君家世舊湖海")
+    assert p_sj.segments == ("2-2-3",) and p_sj.to_sse_dict()["segments"] == ["2-2-3"]
+    p_cl = profiler.profile_line("禪老家風古少林")
+    assert p_cl.segments == ("2-2-3",) and p_cl.to_sse_dict()["segments"] == ["2-2-3"]
+    assert (p_cl.chars[0].sem_mask & SEM_BIT_HUMAN_BODY) != 0
+    assert (p_cl.chars[1].sem_mask & SEM_BIT_HUMAN_BODY) != 0
+    assert (p_cl.chars[1].sem_mask & SEM_BIT_STEM_PROPER) == 0
+
+    p_5tail3 = profiler.profile_line("青山古少林")
+    assert p_5tail3.segments == ("2-3",)
+    p_cross_lm = profiler.profile_line("獨徘徊水上")
+    assert p_cross_lm.segments == ("1-2-2",)
+
+    # 4. Disyllabic word-context polysemy pruning (`牛/斗/女/燕/甲/李/老/龍`)
+    assert (p_xh.chars[6].sem_mask & SEM_BIT_ASTRONOMY) == 0
+    assert (p_xh.chars[6].sem_mask & SEM_BIT_FAUNA) != 0
+
+    p_star = profiler.profile_line("坐看牽牛織女星")
+    assert (p_star.chars[3].sem_mask & SEM_BIT_ASTRONOMY) != 0
+    assert (p_star.chars[5].sem_mask & SEM_BIT_ASTRONOMY) != 0
+
+    p_girl = profiler.profile_line("兒女共沾巾")
+    assert (p_girl.chars[1].sem_mask & SEM_BIT_ASTRONOMY) == 0
+    assert (p_girl.chars[1].sem_mask & SEM_BIT_HUMAN_BODY) != 0
+
+    p_dou = profiler.profile_line("李白一斗詩百篇")
+    assert (p_dou.chars[3].sem_mask & SEM_BIT_ASTRONOMY) == 0
+    assert (p_dou.chars[3].sem_mask & SEM_BIT_NUMBER_MEAS) != 0
+
+    p_yan = profiler.profile_line("幾處早鶯爭暖樹")
+    p_xy = profiler.profile_line("誰家新燕啄春泥")
+    assert (p_xy.chars[3].sem_mask & SEM_BIT_STEM_PROPER) == 0
+    assert (p_xy.chars[3].sem_mask & SEM_BIT_FAUNA) != 0
+    assert (p_yan.chars[3].sem_mask & p_xy.chars[3].sem_mask) != 0
+
+    p_jia = profiler.profile_line("黃沙百戰穿金甲")
+    assert (p_jia.chars[6].sem_mask & SEM_BIT_STEM_PROPER) == 0
+    assert (p_jia.chars[6].sem_mask & SEM_BIT_ARTIFACT) != 0
+
+    p_li = profiler.profile_line("桃李春風一杯酒")
+    assert (p_li.chars[1].sem_mask & SEM_BIT_STEM_PROPER) == 0
+    assert (p_li.chars[1].sem_mask & SEM_BIT_FLORA) != 0
+
+    # 5. Strict symmetric single-source `detect_self_pair` positive, negative & edge cases
+    false_self_pairs = (
+        "先師當年末後句",
+        "六一先生入後碑",
+        "繫肘方書識是非",
+        "誰保容顏無是非",
+        "兩眼昏花管是非",
+        "曾讀前書笑古今",
+        "一溪寒水淺深清",
+        "烟淡烟濃遠近秋",
+    )
+    for bad_sp in false_self_pairs:
+        pb = profiler.profile_line(bad_sp)
+        assert pb.self_pair_kind == SELF_PAIR_NONE, f"{bad_sp}: got {pb.self_pair_kind} {pb.self_pair}"
+        assert pb.self_pair["active"] is False and pb.self_pair["slot_type"] == "none", bad_sp
+
+    true_cross_7 = (
+        "何人左手作右字",
+        "無騎北將服南官",
+        "不見前賢畏後生",
+        "莫似北客歌南風",
+    )
+    for good_sp in true_cross_7:
+        pg = profiler.profile_line(good_sp)
+        assert pg.self_pair["active"] is True and pg.self_pair["kind"] == "antonym", good_sp
+        assert pg.self_pair["slot_type"] == "cross_2_5", good_sp
+        assert pg.self_pair["positions"] == [2, 3, 5, 6], good_sp
+        assert pg.self_pair_kind == (SELF_PAIR_ANTONYM | SELF_PAIR_SLOT_CROSS_TAIL)
+        # Offline bucket-only invocation (`word_spans=()`) must produce identical result
+        off_code, off_dict = detect_self_pair(pg.norm_text, (), pg.coarse_upos, pg.sem_masks, pg.func_mask)
+        assert off_code == pg.self_pair_kind and off_dict == pg.self_pair
+
+    p_c5 = profiler.profile_line("左手持右杯")
+    assert p_c5.self_pair["active"] is True and p_c5.self_pair["slot_type"] == "cross_0_3"
+    assert p_c5.self_pair["positions"] == [0, 1, 3, 4]
+
+    p_h4 = profiler.profile_line("花明月暗籠輕霧")
+    assert p_h4.self_pair["slot_type"] == "head_0_2"
+    assert p_h4.self_pair_kind == (SELF_PAIR_ANTONYM | SELF_PAIR_SLOT_HEAD4)
+
+    # Edge/empty inputs on `detect_self_pair`
+    assert detect_self_pair("", (), ())[0] == SELF_PAIR_NONE
+    assert detect_self_pair("四字短句", ((0, 2), (2, 4)), (0, 0, 0, 0))[1]["slot_type"] == "none"

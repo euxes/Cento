@@ -368,6 +368,20 @@ TIER_GAMMAS: dict[str, float] = {
 # Per-position alignment relation tags (§8.3)
 RELATION_TAGS: tuple[str, ...] = ("#", "=", "↔", "⟳", "虚字", "")
 
+# Lexical word structure & symmetric intra-line self-parallelism slot contracts (v0.5.0)
+WORD_STRUCTURE_LIANMIAN_TRAD: str = "聯綿"
+WORD_STRUCTURE_LIANMIAN_SIMP: str = "联绵"
+SELF_PAIR_SLOT_NONE: str = "none"
+SELF_PAIR_SLOT_HEAD_0_2: str = "head_0_2"
+SELF_PAIR_SLOT_CROSS_2_5: str = "cross_2_5"
+SELF_PAIR_SLOT_CROSS_0_3: str = "cross_0_3"
+SELF_PAIR_SLOT_TYPES: tuple[str, ...] = (
+    SELF_PAIR_SLOT_NONE,
+    SELF_PAIR_SLOT_HEAD_0_2,
+    SELF_PAIR_SLOT_CROSS_2_5,
+    SELF_PAIR_SLOT_CROSS_0_3,
+)
+
 # Tag Traditional/Simplified display lookup
 TAG_DISPLAY_TRAD: dict[str, str] = {
     "工对": "工對",

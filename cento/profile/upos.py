@@ -15,11 +15,13 @@ Uses `KoichiYasuoka/roberta-classical-chinese-base-upos` (Apache-2.0):
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 
 import numpy as np
 import onnxruntime as ort
@@ -78,16 +80,63 @@ class UposTagResult:
     segments: tuple[str, ...] = ()
 
 
+# Authoritative closed set of pure classical Chinese monomorphemic / indivisible Lianmian words
+# (`聯綿詞`, alliterative, rhyming, or transliterated disyllables that MUST NOT be decomposed
+# character-by-character; strictly excludes analyzable coordinate compounds like `重疊/飄零/流落`).
+CLASSICAL_LIANMIAN_UPOS: dict[str, int] = {
+    # Dynamic / behavioral & simile verbal Lianmian words -> VERB (2)
+    **dict.fromkeys(
+        (
+            "邂逅", "徘徊", "彷徨", "旁皇", "蹉跎", "躊躇", "躊躕", "猶豫", "猶預",
+            "綢繆", "躑躅", "彷彿", "仿佛", "婆娑", "匍匐", "顛沛",
+        ),
+        2,
+    ),
+    # Stative / descriptive & atmospheric Lianmian words -> ADJ (3)
+    **dict.fromkeys(
+        (
+            "逍遙", "從容", "倉皇", "依稀", "蕭條", "寂寞", "窈窕", "玲瓏", "繾綣",
+            "蹣跚", "恍惚", "朦朧", "氤氳", "旖旎", "葳蕤", "崢嶸", "崔嵬", "嶙峋",
+            "嵯峨", "澎湃", "潺湲", "漣漪", "浩渺", "渺茫", "蒼茫", "蕭瑟", "淅瀝",
+            "滂沱", "闌珊", "惆悵", "憔悴", "慷慨",
+        ),
+        3,
+    ),
+    # Nominal / flora / fauna / gem / artifact / temporal Lianmian words -> NOUN (0)
+    **dict.fromkeys(
+        (
+            "須臾", "芙蓉", "鴛鴦", "琵琶", "麒麟", "玻璃", "琉璃", "瑠璃", "珊瑚",
+            "瑪瑙", "琥珀", "蝴蝶", "胡蝶", "蜻蜓", "蟋蟀", "蟾蜍", "鷓鴣", "鸚鵡",
+            "鳳凰", "葡萄", "蒲桃", "苜蓿", "薔薇", "茱萸", "蒹葭", "菡萏", "芍藥",
+            "芙蕖", "蜘蛛", "螳螂", "蜉蝣", "鸕鶿", "鷦鷯", "駱駝", "驊騮", "箜篌",
+            "鞦韆", "秋千", "轆轤", "罘罳", "屠蘇", "醍醐", "袈裟",
+        ),
+        0,
+    ),
+}
+
 # Classical fixed disyllabic titles, offices & nominal compounds whose initial character is often
-# homographic with a verb/preposition (e.g. `使君`, `將軍`, `刺史`, `丞相`, `先生`)
+# homographic with a verb/preposition/antonym morpheme (e.g. `使君`, `將軍`, `先師`, `先生`, `大夫`)
 _FIXED_CLASSICAL_NOUN_COMPOUNDS: frozenset[str] = frozenset(
     {
         "使君", "太守", "刺史", "將軍", "丞相", "宰相", "司馬", "司徒", "司空",
         "尚書", "侍郎", "侍中", "御史", "給事", "舍人", "拾遺", "補闕", "校書",
         "主簿", "縣令", "長史", "參軍", "節度", "都督", "都護", "從事", "博士",
         "學士", "居士", "處士", "羽士", "道士", "先生", "夫子", "天子", "君王",
-        "公主", "公子", "王孫", "大夫", "丈夫",
+        "公主", "公子", "王孫", "大夫", "丈夫", "先師", "宗師", "先帝", "先王",
+        "先君", "夫人", "大人", "丈人", "君子", "小人", "故人", "佳人", "美人",
+        "麗人", "真人", "仙人", "山人", "道人", "上人", "高士", "名士", "方士",
+        "衲子", "禪師", "法師", "大師", "國師", "禪老", "長老", "太師", "太傅",
+        "太保", "太尉", "太史", "太常", "少府", "少尹", "少卿", "中書", "中丞",
+        "郎中", "員外", "司業", "祭酒", "翰林", "樞密", "通判", "縣尉", "常侍",
+        "散騎", "車騎", "驃騎",
     }
+)
+
+# Disambiguation sets for noun/verb homograph `騎` (qí = ride VERB vs jì = cavalry/rider NOUN)
+_MOUNT_OBJECT_CHARS: frozenset[str] = frozenset("馬牛驢騾駒驄驥鶴鯨龍虎鳳鸞鹿象羊駝鯉")
+_NOMINAL_CAVALRY_PREFIXES: frozenset[str] = frozenset(
+    "無有鐵輕胡飛單千萬百數一兩雙匹精驍游遊邊番虜羌戎突羽獵從車驃散歸征驛連絲餘眾群孤殘小大勁悍勇健奇伏邏偵選良善好快怒驕嘶鳴"
 )
 
 _CLASSICAL_NUMERAL_CHARS: frozenset[str] = frozenset(
@@ -429,21 +478,93 @@ def fine_tag_to_coarse_id(fine_label: str) -> int:
     return UD_TO_COARSE_UPOS.get(upos_head, 11)
 
 
+def _find_lianmian_spans(text: str) -> list[tuple[int, int]]:
+    """Locate non-overlapping 2-char pure Lianmian word spans, prioritizing natural metrical beats."""
+    L = len(text)
+    if L < 2:
+        return []
+    if L == 2:
+        order: tuple[int, ...] = (0,)
+    elif L == 5:
+        order = (0, 3, 2, 1)
+    elif L == 7:
+        order = (0, 2, 5, 4, 1, 3)
+    else:
+        order = tuple(range(L - 1))
+
+    used = [False] * L
+    found: list[tuple[int, int]] = []
+    for s in order:
+        if s + 1 < L and not used[s] and not used[s + 1]:
+            if text[s : s + 2] in CLASSICAL_LIANMIAN_UPOS:
+                used[s] = True
+                used[s + 1] = True
+                found.append((s, s + 2))
+    found.sort()
+    return found
+
+
+def resolve_lexical_word_spans(
+    length: int,
+    spans: tuple[tuple[int, int], ...] | list[tuple[int, int]],
+    coarse_upos: tuple[int, ...] | list[int] = (),
+) -> tuple[tuple[int, int], ...]:
+    """Resolve merged lexical word spans (e.g. tail-3 `[ADJ] + [NOUN+NOUN]` -> `(L-3, L)` like `舊湖海`)."""
+    norm_spans = tuple((int(s), int(e)) for s, e in spans)
+    if (
+        length in (5, 7)
+        and len(norm_spans) >= 2
+        and len(coarse_upos) >= length
+        and norm_spans[-2] == (length - 3, length - 2)
+        and norm_spans[-1] == (length - 2, length)
+        and int(coarse_upos[length - 3]) == 3
+        and int(coarse_upos[length - 2]) in (0, 1)
+        and int(coarse_upos[length - 1]) in (0, 1)
+    ):
+        return (*norm_spans[:-2], (length - 3, length))
+    return norm_spans
+
+
+def _segment_pattern_cuts(pattern: str, length: int) -> set[int] | None:
+    parts = pattern.split("-")
+    if not parts or not all(p.isdigit() for p in parts):
+        return None
+    nums = [int(p) for p in parts]
+    if sum(nums) != length or any(n <= 0 for n in nums):
+        return None
+    cuts: set[int] = set()
+    acc = 0
+    for n in nums[:-1]:
+        acc += n
+        cuts.add(acc)
+    return cuts
+
+
 def derive_poetic_segments(
     length: int,
     spans: tuple[tuple[int, int], ...] | list[tuple[int, int]],
     rhythm_str: str,
+    coarse_upos: tuple[int, ...] | list[int] = (),
+    *,
+    lexical_spans: tuple[tuple[int, int], ...] | list[tuple[int, int]] | None = None,
 ) -> tuple[str, ...]:
-    """Derive natural classical metrical cadence segments (macro cadence + fine syntactic rhythm).
+    """Derive natural classical metrical cadence segments strictly respecting `words` boundaries.
 
-    Examples:
-      - 7-char standard `2-2-1-2` / `2-2-2-1` -> `("2-2-3", "2-2-1-2")` / `("2-2-3", "2-2-2-1")`
-      - 7-char `2-2-3`                        -> `("2-2-3",)`
-      - 5-char standard `2-1-2` / `2-2-1`     -> `("2-3", "2-1-2")` / `("2-3", "2-2-1")`
-      - 5-char lead-word `1-2-2`              -> `("1-2-2",)`
+    Any candidate cadence that cuts inside a merged lexical word span `(ws < cut < we)`
+    (e.g. `"2-2-1-2"` cutting inside `舊湖海` `[4, 7]` at `5`, or `"2-3"` cutting inside a
+    cross-beat Lianmian span `[1, 3]` at `2`) is pruned.
     """
     if length <= 0 or not rhythm_str:
         return ()
+    constraint_spans = (
+        tuple((int(s), int(e)) for s, e in lexical_spans)
+        if lexical_spans is not None
+        else (
+            resolve_lexical_word_spans(length, spans, coarse_upos)
+            if coarse_upos
+            else tuple((int(s), int(e)) for s, e in spans)
+        )
+    )
     cuts = {e for _, e in spans[:-1]}
     macro = rhythm_str
     if length == 7:
@@ -455,7 +576,7 @@ def derive_poetic_segments(
             macro = "2-1-2-2"
         elif 4 in cuts and 1 in cuts and 2 not in cuts and 3 not in cuts:
             macro = "1-3-3"
-        elif 4 in cuts:
+        elif 4 in cuts and not any(ws < 2 < we for ws, we in constraint_spans):
             macro = "2-2-3"
     elif length == 5:
         if 1 in cuts and 3 in cuts and 2 not in cuts:
@@ -464,7 +585,21 @@ def derive_poetic_segments(
             macro = "2-3"
         elif 3 in cuts and 2 not in cuts:
             macro = "3-2"
-    return (macro,) if macro == rhythm_str else (macro, rhythm_str)
+
+    raw_candidates = (macro,) if macro == rhythm_str else (macro, rhythm_str)
+    valid: list[str] = []
+    for cand in raw_candidates:
+        c_cuts = _segment_pattern_cuts(cand, length)
+        if c_cuts is None:
+            continue
+        if any(ws < cut < we for ws, we in constraint_spans for cut in c_cuts):
+            continue
+        if cand not in valid:
+            valid.append(cand)
+
+    if not valid and constraint_spans and sum(e - s for s, e in constraint_spans) == length:
+        valid.append("-".join(str(e - s) for s, e in constraint_spans))
+    return tuple(valid)
 
 
 def derive_poetic_spans_and_rhythm(
@@ -493,8 +628,20 @@ def derive_poetic_spans_and_rhythm(
         if fine_tags[i + 1].startswith("I-"):
             merge_right[i] = True
 
+    # Step 1b: Indivisible classical Lianmian words take highest lexical span precedence
+    lm_spans = _find_lianmian_spans(text)
+    lm_locked_pos: set[int] = set()
+    for ls, le in lm_spans:
+        if ls > 0:
+            merge_right[ls - 1] = False
+        merge_right[ls] = True
+        if ls + 1 < L - 1:
+            merge_right[ls + 1] = False
+        lm_locked_pos.add(ls)
+        lm_locked_pos.add(le - 1)
+
     def _is_locked(pos: int) -> bool:
-        return (pos > 0 and merge_right[pos - 1]) or (pos < L - 1 and merge_right[pos])
+        return pos in lm_locked_pos or (pos > 0 and merge_right[pos - 1]) or (pos < L - 1 and merge_right[pos])
 
     fixed_slots = (0, 3) if L == 5 else ((0, 2, 5) if L == 7 else ())
     for fs in fixed_slots:
@@ -533,6 +680,9 @@ def derive_poetic_spans_and_rhythm(
     def _group_tail3(a: int) -> None:
         # Positions a, a+1, a+2 (tail 3-char cadence of 5-char or 7-char verse)
         if _is_locked(a) or _is_locked(a + 1) or _is_locked(a + 2):
+            if a > 0 and merge_right[a - 1] and not _is_locked(a + 1) and not _is_locked(a + 2):
+                if _can_pair_2slot(a + 1):
+                    merge_right[a + 1] = True
             return
         c0, c1, c2 = coarse_ids[a], coarse_ids[a + 1], coarse_ids[a + 2]
         ch0, ch1, ch2 = text[a], text[a + 1], text[a + 2]
@@ -690,17 +840,106 @@ def decode_upos_sequence(text: str, pred_label_ids: list[int] | np.ndarray, id2l
             has_neg = True
 
     L = len(text)
-    # a1) Fixed classical disyllabic titles & nominal compounds (e.g. `使君` -> `[NOUN, NOUN]`)
+    raw_coarse = tuple(coarse_ids)
+
+    # a0) Unify internal `coarse_upos` across raw `B-/I-` locked morphological spans
+    idx_bi = 0
+    while idx_bi < L:
+        if idx_bi + 1 < L and fine_tags[idx_bi + 1].startswith("I-"):
+            end_bi = idx_bi + 1
+            while end_bi < L and fine_tags[end_bi].startswith("I-"):
+                end_bi += 1
+            span_c = coarse_ids[idx_bi:end_bi]
+            if len(set(span_c)) > 1:
+                if fine_tags[idx_bi].startswith("B-"):
+                    if set(span_c) <= {0, 1}:
+                        uni_c = 1 if 1 in span_c else 0
+                    elif set(span_c) <= {0, 1, 5} and not any(
+                        text[k] in _CLASSICAL_NUMERAL_CHARS for k in range(idx_bi, end_bi)
+                    ):
+                        uni_c = 1 if 1 in span_c else 0
+                    else:
+                        uni_c = coarse_ids[end_bi - 1]
+                        if uni_c in FUNCTION_UPOS_IDS and coarse_ids[idx_bi] not in FUNCTION_UPOS_IDS:
+                            uni_c = coarse_ids[idx_bi]
+                    for k in range(idx_bi, end_bi):
+                        if text[k] in _CLASSICAL_NUMERAL_CHARS and coarse_ids[k] == 5 and uni_c in (0, 1):
+                            continue
+                        coarse_ids[k] = uni_c
+                        if uni_c not in FUNCTION_UPOS_IDS and text[k] not in FUNCTION_CHARS:
+                            func_mask &= ~(1 << k)
+                elif (
+                    end_bi - idx_bi == 2
+                    and fine_tags[idx_bi] == "VERB|VerbForm=Part"
+                    and coarse_ids[end_bi - 1] in (0, 1)
+                ):
+                    # Lexicalized Compound Noun split as `VERB|VerbForm=Part + I-NOUN/PROPN` (e.g. `織女`)
+                    uni_c = coarse_ids[end_bi - 1]
+                    coarse_ids[idx_bi] = uni_c
+                    func_mask &= ~(1 << idx_bi)
+            idx_bi = end_bi
+        else:
+            idx_bi += 1
+
+    # a1) Pure classical Lianmian words: lock word-internal `coarse_upos` to word-level UPOS
+    lm_spans = _find_lianmian_spans(text)
+    lm_positions: set[int] = set()
+    for ls, le in lm_spans:
+        w_lm = text[ls:le]
+        target_u = CLASSICAL_LIANMIAN_UPOS[w_lm]
+        if w_lm == "躑躅" and raw_coarse[ls] in (0, 1) and raw_coarse[ls + 1] in (0, 1):
+            target_u = 0
+        for k in range(ls, le):
+            coarse_ids[k] = target_u
+            func_mask &= ~(1 << k)
+            lm_positions.add(k)
+
+    # a2) Fixed classical disyllabic titles & nominal compounds (e.g. `使君`, `先師`, `先生` -> `[NOUN, NOUN]`)
     fixed_slots = (0,) if L == 2 else ((0, 3) if L == 5 else ((0, 2, 5) if L == 7 else ()))
     for fs in fixed_slots:
-        if fs + 1 < L and text[fs : fs + 2] in _FIXED_CLASSICAL_NOUN_COMPOUNDS:
+        if (
+            fs + 1 < L
+            and fs not in lm_positions
+            and (fs + 1) not in lm_positions
+            and text[fs : fs + 2] in _FIXED_CLASSICAL_NOUN_COMPOUNDS
+        ):
             coarse_ids[fs] = 0
             coarse_ids[fs + 1] = 0
             func_mask &= ~((1 << fs) | (1 << (fs + 1)))
 
+    # a3) Noun/Verb homograph `騎` disambiguation (`無騎/鐵騎/輕騎/千騎` jì=NOUN vs `騎馬/騎鶴` qí=VERB;
+    #     prevents `VerbForm=Part -> ADJ(3)` corruption on nominal cavalry & compound slots)
+    for pos, ch in enumerate(text):
+        if ch != "騎" or pos in lm_positions:
+            continue
+        takes_mount_obj = (
+            pos + 1 < L
+            and text[pos + 1] in _MOUNT_OBJECT_CHARS
+            and not (L == 7 and pos in (1, 3))
+            and not (L == 5 and pos == 1)
+        )
+        in_nominal_cavalry_slot = (
+            pos > 0
+            and text[pos - 1] in _NOMINAL_CAVALRY_PREFIXES
+            and (
+                (L == 7 and pos in (1, 3, 5, 6))
+                or (L == 5 and pos in (1, 3, 4))
+                or (L == 2 and pos == 1)
+            )
+            and not takes_mount_obj
+        )
+        if in_nominal_cavalry_slot:
+            coarse_ids[pos] = 0
+            func_mask &= ~(1 << pos)
+        elif coarse_ids[pos] == 3:
+            coarse_ids[pos] = 2 if takes_mount_obj else 0
+            func_mask &= ~(1 << pos)
+
     # b) Numeral (`NUM=5`) + monosyllabic classical measure classifier + Noun (`0/1`) -> `0 (NOUN)`
     #    Eliminates false `VerbForm=Part` / `Degree=Pos` -> `ADJ(3)` drift on `更上一層樓` (`層=NOUN`)!
     for pos in range(1, L - 1):
+        if pos in lm_positions:
+            continue
         if (coarse_ids[pos - 1] == 5 or text[pos - 1] in _CLASSICAL_NUMERAL_CHARS) and (
             text[pos] in _CLASSICAL_MEASURE_NOUNS
         ):
@@ -711,17 +950,18 @@ def decode_upos_sequence(text: str, pred_label_ids: list[int] | np.ndarray, id2l
                 and coarse_ids[pos + 2] in (0, 1)
             )
             if next_is_nominal:
-                if text[pos - 1] in _CLASSICAL_NUMERAL_CHARS:
+                if text[pos - 1] not in lm_positions and text[pos - 1] in _CLASSICAL_NUMERAL_CHARS:
                     coarse_ids[pos - 1] = 5
                     func_mask &= ~(1 << (pos - 1))
                 coarse_ids[pos] = 0
                 func_mask &= ~(1 << pos)
 
-    # a2) Temporal/antiquity attributive modifiers (`舊/新/古/故`) preceding nominal heads -> `3 (ADJ)`
-    #     (e.g. `使君家世【舊】湖海` where `lzh_kyoto` tags `舊` as `NOUN|Case=Tem`)
+    # c) Temporal/antiquity attributive modifiers (`舊/新/古/故`) preceding nominal heads -> `3 (ADJ)`
+    #    (e.g. `使君家世【舊】湖海` where `lzh_kyoto` tags `舊` as `NOUN|Case=Tem`)
     waist = 2 if L == 5 else (4 if L == 7 else -1)
     if (
         waist >= 0
+        and waist not in lm_positions
         and text[waist] in "舊新古故"
         and coarse_ids[waist] == 0
         and coarse_ids[waist + 1] in (0, 1)
@@ -733,7 +973,8 @@ def decode_upos_sequence(text: str, pred_label_ids: list[int] | np.ndarray, id2l
     mod_slots = (0,) if L == 5 else ((0, 2) if L == 7 else ())
     for ms in mod_slots:
         if (
-            text[ms] in "舊新故"
+            ms not in lm_positions
+            and text[ms] in "舊新故"
             and coarse_ids[ms] == 0
             and coarse_ids[ms + 1] in (0, 1)
             and text[ms + 1] not in "今昔古新舊故時年歲日夜朝暮"
@@ -743,6 +984,7 @@ def decode_upos_sequence(text: str, pred_label_ids: list[int] | np.ndarray, id2l
     # Causative / transitive verbal promotion at waist predicate slot ([S:2] + V_caus + [O:NOUN+NOUN], e.g. 潭影-空-人心)
     if (
         waist > 0
+        and waist not in lm_positions
         and base_tags[waist] == "VERB|Degree=Pos"
         and not fine_tags[waist].startswith(("B-", "I-"))
         and coarse_ids[waist - 1] in (0, 1)
@@ -754,10 +996,12 @@ def decode_upos_sequence(text: str, pred_label_ids: list[int] | np.ndarray, id2l
 
     frame_markers, _ = detect_prepositional_frame_slots(text)
     for fp in frame_markers:
-        func_mask |= 1 << fp
+        if fp not in lm_positions:
+            func_mask |= 1 << fp
 
     spans, rhythm_str, rhythm_id = derive_poetic_spans_and_rhythm(text, fine_tags, coarse_ids)
-    segments = derive_poetic_segments(L, spans, rhythm_str)
+    lexical_spans = resolve_lexical_word_spans(L, spans, coarse_ids)
+    segments = derive_poetic_segments(L, spans, rhythm_str, coarse_ids, lexical_spans=lexical_spans)
     return UposTagResult(
         fine_tags=tuple(fine_tags),
         base_tags=tuple(base_tags),
@@ -812,6 +1056,9 @@ class ClassicalUposTagger:
             7: np.ones((1, 7), dtype=np.int64),
             9: np.ones((1, 9), dtype=np.int64),
         }
+        self._cache_lock = threading.Lock()
+        self._line_cache: OrderedDict[str, UposTagResult] = OrderedDict()
+        self._line_cache_max: int = 2048
         self.session = ort.InferenceSession(
             str(self.onnx_path),
             sess_options=sess_opts,
@@ -819,9 +1066,15 @@ class ClassicalUposTagger:
         )
 
     def tag_line(self, norm_text: str) -> UposTagResult:
-        """Run `<2ms` single-line CPU ONNX INT8 inference and decode UPOS + poetic rhythm."""
+        """Run single-line CPU ONNX INT8 inference with bounded immutable result cache and decode UPOS + rhythm."""
         if not norm_text:
             return UposTagResult((), (), (), 0, False, (), "", OTHER_RHYTHM_ID)
+        with self._cache_lock:
+            cached = self._line_cache.get(norm_text)
+            if cached is not None:
+                self._line_cache.move_to_end(norm_text)
+                return cached
+
         L = len(norm_text)
         ids = np.empty((1, L + 2), dtype=np.int64)
         ids[0, 0] = self.cls_id
@@ -837,7 +1090,13 @@ class ClassicalUposTagger:
 
         logits = self.session.run(["logits"], {"input_ids": ids, "attention_mask": mask})[0]
         preds = logits[0, 1 : L + 1].argmax(axis=-1)
-        return decode_upos_sequence(norm_text, preds, self.id2label)
+        res = decode_upos_sequence(norm_text, preds, self.id2label)
+        with self._cache_lock:
+            self._line_cache[norm_text] = res
+            self._line_cache.move_to_end(norm_text)
+            if len(self._line_cache) > self._line_cache_max:
+                self._line_cache.popitem(last=False)
+        return res
 
     def evaluate_lzh_kyoto(
         self,

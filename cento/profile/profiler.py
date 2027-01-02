@@ -26,6 +26,10 @@ from cento.constants import (
     MODELS_DIR,
     NOMINAL_SEM_MASK,
     PROFILES_DIR,
+    SELF_PAIR_SLOT_CROSS_0_3,
+    SELF_PAIR_SLOT_CROSS_2_5,
+    SELF_PAIR_SLOT_HEAD_0_2,
+    SELF_PAIR_SLOT_NONE,
     SEM_BIT_ARCHITECTURE,
     SEM_BIT_ARTIFACT,
     SEM_BIT_ASTRONOMY,
@@ -42,6 +46,8 @@ from cento.constants import (
     TONE_SYMBOLS,
     TONE_ZE,
     VALID_LENGTHS,
+    WORD_STRUCTURE_LIANMIAN_SIMP,
+    WORD_STRUCTURE_LIANMIAN_TRAD,
 )
 from cento.profile.rhyme import (
     DEFAULT_PINGSHUI_PATH,
@@ -55,12 +61,15 @@ from cento.profile.semantics import (
     decode_sem_mask_labels,
 )
 from cento.profile.upos import (
+    CLASSICAL_LIANMIAN_UPOS,
     _CLASSICAL_NUMERAL_CHARS,
     _COORDINATE_TAIL2_NOUNS,
     _FIXED_CLASSICAL_NOUN_COMPOUNDS,
     ClassicalUposTagger,
     derive_poetic_segments,
+    derive_poetic_spans_and_rhythm,
     detect_prepositional_frame_slots,
+    resolve_lexical_word_spans,
 )
 
 
@@ -220,6 +229,7 @@ _STRUCTURE_TRAD_TO_SIMP: dict[str, str] = {
     "動補": "动补",
     "數名": "数名",
     "介賓": "介宾",
+    WORD_STRUCTURE_LIANMIAN_TRAD: WORD_STRUCTURE_LIANMIAN_SIMP,
     "領字": "领字",
     "虛詞": "虚词",
     "單字": "单字",
@@ -235,9 +245,26 @@ _STATIVE_ADVERBIAL_MODS: frozenset[str] = frozenset(
 
 _SYNONYM_PARALLEL_PREDICATES: frozenset[str] = frozenset(
     {
-        "重疊", "飄零", "流落", "徘徊", "惆悵", "思量", "尋覓",
-        "奔走", "飛騰", "搖落", "凋零", "淒涼", "蕭條", "寂寞",
+        "重疊", "飄零", "流落", "思量", "尋覓",
+        "奔走", "飛騰", "搖落", "凋零", "淒涼",
     }
+)
+
+# Opaque proper names & philosophical titles forbidden from character-morpheme antonym splitting in `detect_self_pair`
+_OPAQUE_SELF_PAIR_WORDS: frozenset[str] = frozenset(
+    {
+        "老子", "莊子", "孟子", "孔子", "荀子", "韓子", "墨子", "列子", "孫子", "吳子",
+        "曾子", "顏子", "朱子", "天竺", "扶桑", "閶闔", "姑射", "華胥", "少林", "瀟湘",
+        "洞庭", "崑崙", "蓬萊", "方丈", "瀛洲", "東坡", "西施", "西子", "南華",
+    }
+)
+
+_DIRECTION_OR_POLAR_MODS: frozenset[str] = frozenset(
+    "東西南北上下前後內外裏表遠近高低深淺新舊古今大小長短寒暑朝暮早晚生死真假虛實公私主客賓陰陽乾坤天地"
+)
+
+_MANIP_TRANS_V1: frozenset[str] = frozenset(
+    "弄拂吹折摘採開掩抱攜揮拍舉推敲投掛捲舒傾倒看望見聞知"
 )
 
 _RAW_INTRA_ANTONYM_PAIRS: tuple[tuple[str, str], ...] = (
@@ -288,9 +315,11 @@ def _empty_self_pair_dict() -> dict[str, Any]:
     return {
         "active": False,
         "kind": "none",
+        "slot_type": SELF_PAIR_SLOT_NONE,
         "label_trad": "",
         "label_simp": "",
         "positions": [],
+        "is_vo_parallel": False,
     }
 
 
@@ -321,6 +350,8 @@ def _classify_2char_span(
     sem0 = int(sem_masks[s]) if s < len(sem_masks) else 0
     sem1 = int(sem_masks[s + 1]) if (s + 1) < len(sem_masks) else 0
 
+    if w in CLASSICAL_LIANMIAN_UPOS:
+        return (c0 if c0 == c1 else CLASSICAL_LIANMIAN_UPOS[w]), WORD_STRUCTURE_LIANMIAN_TRAD
     if w in _FIXED_CLASSICAL_NOUN_COMPOUNDS:
         return 0, "偏正"
     if c0 in FUNCTION_UPOS_IDS and c1 in FUNCTION_UPOS_IDS:
@@ -334,7 +365,7 @@ def _classify_2char_span(
     if c0 in (0, 1, 6) and c1 in (2, 3):
         return c1, "主謂"
     if c0 == 2 and c1 in (0, 1, 5, 6):
-        return (8, "介賓") if ch0 in "如似若" else (2, "動賓")
+        return 2, "動賓"
     if c0 in (2, 3, 4, 5, 7) and c1 in (2, 3, 7):
         if ch0 == ch1 or (ch0, ch1) in _INTRA_ANTONYM_SET or w in _SYNONYM_PARALLEL_PREDICATES:
             return c1, "並列"
@@ -373,24 +404,13 @@ def build_word_profiles(
 
     Each item satisfies `{span: [s, e], text_trad, text_simp, upos, upos_label_trad,
     upos_label_simp, structure_trad, structure_simp}` where `structure_trad` is in
-    `{偏正, 主謂, 動賓, 並列, 動補, 數名, 介賓, 領字, 虛詞, 單字}`.
+    `{偏正, 主謂, 動賓, 並列, 動補, 數名, 介賓, 聯綿, 領字, 虛詞, 單字}`.
     """
     L = len(norm_text)
     if L == 0 or not word_spans:
         return ()
 
-    spans = list(word_spans)
-    # Decouple nominal 3-char modifier-head phrase (`[ADJ] + [NOUN+NOUN]`, e.g. `舊` + `湖海` -> `舊湖海 (偏正)`)
-    # while keeping verbal/adverbial lead words (`籠 + 輕霧`, `見 + 春羞`, `寧 + 長策`) split as `領字 + phrase`.
-    if (
-        len(spans) >= 2
-        and spans[-2] == (L - 3, L - 2)
-        and spans[-1] == (L - 2, L)
-        and int(coarse_upos[L - 3]) == 3
-        and int(coarse_upos[L - 2]) in (0, 1)
-        and int(coarse_upos[L - 1]) in (0, 1)
-    ):
-        spans = [*spans[:-2], (L - 3, L)]
+    spans = list(resolve_lexical_word_spans(L, list(word_spans), list(coarse_upos)))
 
     frame_markers, nominalized_slots = detect_prepositional_frame_slots(norm_text)
     out: list[dict[str, Any]] = []
@@ -446,71 +466,133 @@ def build_word_profiles(
     return tuple(out)
 
 
+def _self_pair_upos_compat(ua: int, ub: int, *, is_antonym_axis: bool = False, structure: str = "") -> bool:
+    """Return True if aligned intra-line beat positions `(ua, ub)` have compatible coarse UPOS."""
+    if ua == ub or ({ua, ub} <= {0, 1}) or ({ua, ub} <= {2, 3}):
+        return True
+    if is_antonym_axis and structure == "偏正" and ({ua, ub} <= {0, 1, 3}):
+        return True
+    return False
+
+
+def _is_opaque_for_antonym_split(w: str, c0: int, c1: int, partner_c0: int, partner_c1: int) -> bool:
+    """Return True if 2-char word `w` is an indivisible title, proper name, or Lianmian compound."""
+    if w in CLASSICAL_LIANMIAN_UPOS or w in _FIXED_CLASSICAL_NOUN_COMPOUNDS or w in _OPAQUE_SELF_PAIR_WORDS:
+        return True
+    # Asymmetric proper noun (`PROPN+PROPN`) against a plain common noun without directional prefix
+    if c0 == 1 and c1 == 1 and not (partner_c0 == 1 and partner_c1 == 1):
+        if w[0] not in _DIRECTION_OR_POLAR_MODS:
+            return True
+    return False
+
+
 def detect_self_pair(
     norm_text: str,
-    word_spans: Sequence[tuple[int, int]],
-    coarse_upos: Sequence[int],
+    word_spans: Sequence[tuple[int, int]] | None = (),
+    coarse_upos: Sequence[int] = (),
     sem_masks: Sequence[int] = (),
     func_mask: int = 0,
 ) -> tuple[int, dict[str, Any]]:
-    """Detect distinct-character intra-line self-parallelism (`當句自對`) and encode `uint8` `self_pair_kind`.
+    """Single source of truth for strict symmetric intra-line self-parallelism (`當句自對`).
 
-    Detects:
-      1. Head 4-char `[0:2] <-> [2:4]` symmetric antonym or parallel pair (with 4 distinct chars,
-         rejecting character-repetition patterns like `烟淡烟濃` so `未應重字` never regresses):
-         - Antonym (`花明/月暗`, `別易/會難`) -> `kind="antonym"`, `bit0 | bit2` (`0x05`)
-         - Parallel (`雲黯/天低`, `鴉啼/影亂`, `流水/落花`, `履堅/抱節`) -> `kind="parallel"`, `bit1 | bit2` (`0x06`)
-      2. Cross-slot 2-char antonym pair (`何人【左手】作【右字】` `左<->右`) or disyllabic compound antonym
-         (`一溪寒水【淺深】清` `淺<->深`) -> `kind="antonym"`, `bit0 | bit3` (`0x09`).
+    Rules:
+      1. Strictly rejects single 2-char internal antonym compounds (`是非`, `古今`, `淺深`, `遠近`, `興亡`)
+         and asymmetric cross-beat pairs (`[0:2] <-> [5:7]`, e.g. `先師當年末後句`).
+      2. Accepts ONLY symmetric equal-length 2-char metrical beat pairs that match merged lexical `words`:
+         - 7-char: `[0:2] <-> [2:4]` (`slot_type="head_0_2"`, `SELF_PAIR_SLOT_HEAD4`)
+                   `[2:4] <-> [5:7]` (`slot_type="cross_2_5"`, `SELF_PAIR_SLOT_CROSS_TAIL`)
+         - 5-char: `[0:2] <-> [2:4]` (`slot_type="head_0_2"`, `SELF_PAIR_SLOT_HEAD4`)
+                   `[0:2] <-> [3:5]` (`slot_type="cross_0_3"`, `SELF_PAIR_SLOT_CROSS_TAIL`)
+      3. Forbids decomposing lexicalized titles/offices/proper-names/Lianmian words (`先生`, `先師`,
+         `宗師`, `將軍`, `使君`, `大夫`, `丈夫`, `君子`, `小人`, `邂逅`, ...) into character morphemes,
+         and requires matching internal phrase constructions + aligned per-character UPOS compatibility.
     """
     L = len(norm_text)
     if L not in (5, 7) or len(coarse_upos) < L:
         return SELF_PAIR_NONE, _empty_self_pair_dict()
 
+    raw_spans = (
+        tuple((int(s), int(e)) for s, e in word_spans)
+        if word_spans
+        else derive_poetic_spans_and_rhythm(norm_text, ("",) * L, list(coarse_upos))[0]
+    )
+    lex_spans = set(resolve_lexical_word_spans(L, raw_spans, list(coarse_upos)))
     frame_markers, nominalized_slots = detect_prepositional_frame_slots(norm_text)
-    cuts = {e for _, e in word_spans[:-1]} if word_spans else set()
 
-    slot_bits = 0
-    primary_kind = SELF_PAIR_NONE
-    label_trad = ""
-    positions: list[int] = []
+    if L == 7:
+        slot_specs: tuple[tuple[int, int, str, int], ...] = (
+            (0, 2, SELF_PAIR_SLOT_HEAD_0_2, SELF_PAIR_SLOT_HEAD4),
+            (2, 5, SELF_PAIR_SLOT_CROSS_2_5, SELF_PAIR_SLOT_CROSS_TAIL),
+        )
+    else:
+        slot_specs = (
+            (0, 2, SELF_PAIR_SLOT_HEAD_0_2, SELF_PAIR_SLOT_HEAD4),
+            (0, 3, SELF_PAIR_SLOT_CROSS_0_3, SELF_PAIR_SLOT_CROSS_TAIL),
+        )
 
-    # 1. Head 4-char `[0:2] <-> [2:4]` distinct-character self-parallelism
-    head4_aligned = (2 in cuts and 4 in cuts) if L == 7 else (2 in cuts and (4 in cuts or L == 5))
-    if (
-        head4_aligned
-        and (L == 7 or 4 in cuts)
-        and len(set(norm_text[:4])) == 4
-        and (int(func_mask) & 0x0F) == 0
-        and all(norm_text[i] not in FUNCTION_CHARS and int(coarse_upos[i]) not in FUNCTION_UPOS_IDS for i in range(4))
-    ):
-        _, st_a = _classify_2char_span(norm_text, 0, coarse_upos, sem_masks, frame_markers, nominalized_slots)
-        _, st_b = _classify_2char_span(norm_text, 2, coarse_upos, sem_masks, frame_markers, nominalized_slots)
-        c0, c1, c2, c3 = (int(coarse_upos[i]) for i in range(4))
-        ant_02 = (norm_text[0], norm_text[2]) in _INTRA_ANTONYM_SET
-        ant_13 = (norm_text[1], norm_text[3]) in _INTRA_ANTONYM_SET
+    best_hit: tuple[int, int, str, str, list[int], bool] | None = None  # (priority, code_u8, kind, slot_type, pos, is_vo)
 
-        struct_compat = (st_a == st_b) or ({st_a, st_b} <= {"主謂", "動補"})
-        if struct_compat and (ant_02 or ant_13):
-            slot_bits |= SELF_PAIR_SLOT_HEAD4
-            primary_kind = SELF_PAIR_ANTONYM
-            w_a, w_b = norm_text[0:2], norm_text[2:4]
-            label_trad = f"當句自對（{w_a}↔{w_b}）"
-            positions = [0, 1, 2, 3]
-        elif st_a == st_b:
+    for s1, s2, slot_name, slot_flag in slot_specs:
+        if (s1, s1 + 2) not in lex_spans or (s2, s2 + 2) not in lex_spans:
+            continue
+        idxs = (s1, s1 + 1, s2, s2 + 1)
+        chars_4 = [norm_text[i] for i in idxs]
+        if len(set(chars_4)) < 4:
+            continue
+        if any(
+            ((int(func_mask) >> i) & 1)
+            or norm_text[i] in FUNCTION_CHARS
+            or int(coarse_upos[i]) in FUNCTION_UPOS_IDS
+            for i in idxs
+        ):
+            continue
+
+        w_a = norm_text[s1 : s1 + 2]
+        w_b = norm_text[s2 : s2 + 2]
+        c_a0, c_a1 = int(coarse_upos[s1]), int(coarse_upos[s1 + 1])
+        c_b0, c_b1 = int(coarse_upos[s2]), int(coarse_upos[s2 + 1])
+        _, st_a = _classify_2char_span(norm_text, s1, coarse_upos, sem_masks, frame_markers, nominalized_slots)
+        _, st_b = _classify_2char_span(norm_text, s2, coarse_upos, sem_masks, frame_markers, nominalized_slots)
+
+        # A) Symmetric 2-char beat antonym self-pair (`花明↔月暗`, `別易↔會難`, `左手↔右字`, `北將↔南官`)
+        struct_compat_ant = (st_a == st_b and st_a != WORD_STRUCTURE_LIANMIAN_TRAD) or (
+            {st_a, st_b} <= {"主謂", "動補"}
+        )
+        if (
+            struct_compat_ant
+            and not _is_opaque_for_antonym_split(w_a, c_a0, c_a1, c_b0, c_b1)
+            and not _is_opaque_for_antonym_split(w_b, c_b0, c_b1, c_a0, c_a1)
+        ):
+            pair_0 = (norm_text[s1], norm_text[s2])
+            pair_1 = (norm_text[s1 + 1], norm_text[s2 + 1])
+            ant_0 = pair_0 in _INTRA_ANTONYM_SET and pair_0 not in {("是", "非"), ("非", "是")}
+            ant_1 = pair_1 in _INTRA_ANTONYM_SET and pair_1 not in {("是", "非"), ("非", "是")}
+            if (ant_0 or ant_1) and _self_pair_upos_compat(
+                c_a0, c_b0, is_antonym_axis=ant_0, structure=st_a
+            ) and _self_pair_upos_compat(
+                c_a1, c_b1, is_antonym_axis=ant_1, structure=st_a
+            ):
+                code_u8 = int(SELF_PAIR_ANTONYM | slot_flag)
+                best_hit = (2, code_u8, "antonym", slot_name, list(idxs), False)
+                break  # Antonym on first valid symmetric slot has maximum precedence
+
+        # B) Symmetric head-4 (`[0:2] <-> [2:4]`) non-antonym parallel juxtaposition (`雲黯·天低`, `流水·落花`)
+        if slot_name == SELF_PAIR_SLOT_HEAD_0_2 and st_a == st_b and best_hit is None:
+            pos_compat = _self_pair_upos_compat(c_a0, c_b0) and _self_pair_upos_compat(c_a1, c_b1)
+            if not pos_compat:
+                continue
             is_parallel_pair = False
+            is_vo = False
             if st_a == "主謂":
-                # Dual Subject-Predicate juxtaposition (`雲黯/天低`, `鴉啼/影亂`, `風急/天高`)
-                is_parallel_pair = True
+                if not (c_a0 in (0, 1) and c_a1 == 2 and c_b0 in (0, 1) and c_b1 == 3 and norm_text[1] in _MANIP_TRANS_V1):
+                    is_parallel_pair = True
             elif st_a in ("動賓", "動補"):
-                # Dual Verb-Object / Verb-Complement juxtaposition (`履堅/抱節`, `尋章/摘句`, `繞樹/藏身`)
                 if norm_text[0] not in "為爲以除將有在如" and norm_text[2] not in "為爲以除將有在如":
                     is_parallel_pair = True
-            elif st_a == "數名":
+                    is_vo = st_a == "動賓"
+            elif st_a in ("數名", WORD_STRUCTURE_LIANMIAN_TRAD):
                 is_parallel_pair = True
-            elif st_a == "偏正" and c0 in (2, 3) and c2 == c0 and c1 in (0, 1) and c3 in (0, 1):
-                # Dual Attributive-Noun parallel imagery (`流水/落花`, `清風/明月`, `斜風/細雨`),
-                # excluding locative/genitive chains (`砌下/落梅`, `使君/家世`)
+            elif st_a == "偏正" and c_a0 in (2, 3) and c_b0 in (2, 3) and c_a1 in (0, 1) and c_b1 in (0, 1):
                 if norm_text[1] not in _LOCATIVE_OR_PART_HEADS and norm_text[3] not in _LOCATIVE_OR_PART_HEADS:
                     if not sem_masks or len(sem_masks) < 4:
                         is_parallel_pair = True
@@ -520,67 +602,25 @@ def detect_self_pair(
                         is_parallel_pair = (m1 & m3) != 0
 
             if is_parallel_pair:
-                slot_bits |= SELF_PAIR_SLOT_HEAD4
-                primary_kind = SELF_PAIR_PARALLEL
-                w_a, w_b = norm_text[0:2], norm_text[2:4]
-                label_trad = f"當句自對（{w_a}·{w_b}）"
-                positions = [0, 1, 2, 3]
+                code_u8 = int(SELF_PAIR_PARALLEL | slot_flag)
+                best_hit = (1, code_u8, "parallel", slot_name, list(idxs), is_vo)
 
-    # 2a. Cross-slot 2-char symmetric antonym pair (e.g. `何人【左手】作【右字】` `[2:4] <-> [5:7]`)
-    two_spans = [(s, e) for s, e in word_spans if (e - s) == 2]
-    for i_sp in range(len(two_spans)):
-        s1, e1 = two_spans[i_sp]
-        for j_sp in range(i_sp + 1, len(two_spans)):
-            s2, e2 = two_spans[j_sp]
-            if (s1, s2) == (0, 2):
-                continue
-            chars_4 = norm_text[s1:e1] + norm_text[s2:e2]
-            if len(set(chars_4)) < 4:
-                continue
-            ant_head = (norm_text[s1], norm_text[s2]) in _INTRA_ANTONYM_SET
-            ant_tail = (norm_text[s1 + 1], norm_text[s2 + 1]) in _INTRA_ANTONYM_SET
-            if not (ant_head or ant_tail):
-                continue
-            u1_tail, u2_tail = int(coarse_upos[s1 + 1]), int(coarse_upos[s2 + 1])
-            tail_compat = (
-                u1_tail == u2_tail
-                or ({u1_tail, u2_tail} <= {0, 1})
-                or ({u1_tail, u2_tail} <= {2, 3})
-            )
-            if tail_compat:
-                slot_bits |= SELF_PAIR_SLOT_CROSS_TAIL
-                primary_kind = SELF_PAIR_ANTONYM
-                if not label_trad:
-                    label_trad = f"當句自對（{norm_text[s1:e1]}↔{norm_text[s2:e2]}）"
-                    positions = [s1, s1 + 1, s2, s2 + 1]
-                break
-
-    # 2b. Adjacent disyllabic antonym compound within a word span (e.g. `淺深` in `一溪寒水淺深清`)
-    for s, e in word_spans:
-        if e - s == 2:
-            a_ch, b_ch = norm_text[s], norm_text[s + 1]
-            if a_ch != b_ch and (a_ch, b_ch) in _INTRA_ANTONYM_SET:
-                slot_bits |= SELF_PAIR_SLOT_CROSS_TAIL
-                if primary_kind == SELF_PAIR_NONE:
-                    primary_kind = SELF_PAIR_ANTONYM
-                if not label_trad:
-                    label_trad = f"當句自對（{a_ch}↔{b_ch}）"
-                    positions = [s, s + 1]
-                break
-
-    if primary_kind == SELF_PAIR_NONE:
+    if best_hit is None:
         return SELF_PAIR_NONE, _empty_self_pair_dict()
 
-    code_u8 = int((primary_kind & 0x03) | slot_bits)
-    kind_str: Literal["antonym", "parallel"] = (
-        "antonym" if primary_kind == SELF_PAIR_ANTONYM else "parallel"
-    )
+    _, code_u8, kind_str, slot_name, positions, is_vo = best_hit
+    w_left = norm_text[positions[0] : positions[1] + 1]
+    w_right = norm_text[positions[2] : positions[3] + 1]
+    sep = "↔" if kind_str == "antonym" else "·"
+    label_trad = f"當句自對（{w_left}{sep}{w_right}）"
     return code_u8, {
         "active": True,
         "kind": kind_str,
+        "slot_type": slot_name,
         "label_trad": label_trad,
         "label_simp": to_simplified_display(label_trad),
         "positions": positions,
+        "is_vo_parallel": is_vo,
     }
 
 
@@ -686,11 +726,6 @@ class LineProfile:
         else:
             role_label_trad = "平尾 → 求上聯"
             role_label_simp = "平尾 → 求上联"
-        resolved_segments = (
-            list(self.segments)
-            if self.segments
-            else list(derive_poetic_segments(self.length, self.word_spans, self.rhythm_str))
-        )
         resolved_words = (
             [dict(w) for w in self.words]
             if self.words
@@ -705,9 +740,28 @@ class LineProfile:
                 )
             ]
         )
+        word_capsule_spans = [tuple(w["span"]) for w in resolved_words]
+        resolved_segments = (
+            list(self.segments)
+            if self.segments
+            else list(
+                derive_poetic_segments(
+                    self.length,
+                    self.word_spans,
+                    self.rhythm_str,
+                    self.coarse_upos,
+                    lexical_spans=word_capsule_spans or None,
+                )
+            )
+        )
         resolved_self_pair = (
             dict(self.self_pair)
-            if (self.self_pair and ("active" in self.self_pair) and (self.self_pair.get("active") or self.self_pair_kind == 0))
+            if (
+                self.self_pair
+                and ("active" in self.self_pair)
+                and ("slot_type" in self.self_pair)
+                and (self.self_pair.get("active") or self.self_pair_kind == 0)
+            )
             else detect_self_pair(
                 self.norm_text,
                 self.word_spans,
@@ -820,13 +874,20 @@ class LineProfiler:
 
         # 4. Canonical intra-line repetition topology, lexical words & intra-line self-parallelism
         topo_pat, topo_id = compute_intra_topo(norm_text)
-        segments = upos_res.segments or derive_poetic_segments(L, upos_res.word_spans, upos_res.rhythm_str)
         words = build_word_profiles(
             norm_text,
             upos_res.word_spans,
             upos_res.coarse_upos,
             sem_masks,
             upos_res.func_mask,
+        )
+        word_capsule_spans = [tuple(w["span"]) for w in words]
+        segments = derive_poetic_segments(
+            L,
+            upos_res.word_spans,
+            upos_res.rhythm_str,
+            upos_res.coarse_upos,
+            lexical_spans=word_capsule_spans or None,
         )
         sp_kind, sp_info = detect_self_pair(
             norm_text,
