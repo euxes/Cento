@@ -424,7 +424,9 @@ def build_live_ci_anchor_checker() -> Callable[[Mapping[str, Any]], bool] | None
         DEFECT_FULL_HEZHANG,
         DEFECT_SUSPECT_HEZHANG,
         MODELS_DIR,
+        STYLE_DANGJU,
         STYLE_FANDUI,
+        STYLE_GONGDUI,
     )
 
     if not CORPUS_DB_PATH.is_file():
@@ -504,6 +506,32 @@ def build_live_ci_anchor_checker() -> Callable[[Mapping[str, Any]], bool] | None
     cos_anti = retriever.compute_pair_cosine(p_anti_u, p_anti_d)
     rr_anti = reranker.score_couplet(p_anti_u, p_anti_d, cos_anti) if reranker is not None else None
 
+    # v0.5.0 Poetic Gates (Issue #10 Bug 1, 2, 4, 5)
+    p_shan_u = profiler.profile_line("山光悅鳥性")
+    p_shan_d = profiler.profile_line("潭影空人心")
+    rr_shan = (
+        reranker.score_couplet(p_shan_u, p_shan_d, retriever.compute_pair_cosine(p_shan_u, p_shan_d))
+        if reranker is not None
+        else None
+    )
+
+    p_heren_u = profiler.profile_line("何人左手作右字")
+    heren_true_p = [
+        profiler.profile_line(t) for t in ("無騎北將服南官", "不見前賢畏後生", "莫似北客歌南風")
+    ]
+    heren_true_rr = [
+        reranker.score_couplet(p_heren_u, pd, retriever.compute_pair_cosine(p_heren_u, pd))
+        if reranker is not None
+        else None
+        for pd in heren_true_p
+    ]
+    p_xizhou_d = profiler.profile_line("繫肘方書識是非")
+    rr_xizhou = (
+        reranker.score_couplet(p_heren_u, p_xizhou_d, retriever.compute_pair_cosine(p_heren_u, p_xizhou_d))
+        if reranker is not None
+        else None
+    )
+
     retriever.close()
 
     def _check(cand_weights: Mapping[str, Any]) -> bool:
@@ -547,6 +575,24 @@ def build_live_ci_anchor_checker() -> Callable[[Mapping[str, Any]], bool] | None
             or DEFECT_FULL_HEZHANG in exp_an["defects"]
         ):
             return False
+
+        # v0.5.0 Gate: `山光悅鳥性 / 潭影空人心` -> `工对`, and symmetric `當句對` beats non-self-paired `繫肘方書識是非`
+        exp_shan = scorer.explain_pair(
+            p_shan_u, p_shan_d, rerank_out=rr_shan, weights_override=cand_weights
+        )
+        if STYLE_GONGDUI not in exp_shan["styles"]:
+            return False
+
+        exp_xz = scorer.explain_pair(
+            p_heren_u, p_xizhou_d, rerank_out=rr_xizhou, weights_override=cand_weights
+        )
+        for pd_dj, rr_dj in zip(heren_true_p, heren_true_rr):
+            exp_dj = scorer.explain_pair(
+                p_heren_u, pd_dj, rerank_out=rr_dj, weights_override=cand_weights
+            )
+            if STYLE_DANGJU not in exp_dj["styles"] or exp_dj["total_score"] <= exp_xz["total_score"]:
+                return False
+
         return True
 
     return _check

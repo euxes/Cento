@@ -39,6 +39,10 @@ from cento.constants import (
     FUNCTION_CHARS,
     FUNCTION_UPOS_IDS,
     SAME_POS_EXEMPT_PARTICLES,
+    SELF_PAIR_SLOT_CROSS_0_3,
+    SELF_PAIR_SLOT_CROSS_2_5,
+    SELF_PAIR_SLOT_HEAD_0_2,
+    SELF_PAIR_SLOT_NONE,
     SEM_BIT_ACTION_STATE,
     SEM_BIT_ARCHITECTURE,
     SEM_BIT_ARTIFACT,
@@ -263,7 +267,7 @@ _DEFECT_UPOS_COMPAT: tuple[tuple[float, ...], ...] = (
 
 def _share_macro_domain(m1: int, m2: int) -> bool:
     a, b = int(m1), int(m2)
-    if (a & b & 0x3FFF) != 0:
+    if (a & b & 0x7FFF) != 0:
         return True
     for macro in (_MACRO_NATURE_MASK, _MACRO_MATERIAL_MASK, _MACRO_HUMAN_MASK):
         if (a & macro) != 0 and (b & macro) != 0:
@@ -574,150 +578,37 @@ def detect_line_self_pair(
     coarse_upos: Sequence[int],
     sem_masks: Sequence[int],
     kb: LexicalKnowledgeBase | None = None,
+    *,
+    word_spans: Sequence[tuple[int, int]] | None = None,
+    func_mask: int = 0,
 ) -> dict[str, Any]:
-    """Detect distinct-character intra-line self-parallelism (`當句自對`).
+    """Delegate intra-line self-parallelism (`當句自對`) detection to single source of truth `profiler.detect_self_pair`.
 
-    Strictly excludes intra-line character repetitions (`烟淡烟濃`, `前身是後身`) so single-side
-    repetitions continue to be penalized as `未應重字`.
+    Eliminates legacy dual-track heuristics: strictly rejects word-internal antonym compounds (`是非/古今/淺深`),
+    asymmetric `[0:2]<->[5:7]` spans (`先師當年末後句`), and lexicalized title/proper-name splitting (`六一先生入後碑`).
     """
-    lex_kb = kb or get_default_lexical_kb()
-    L = len(text)
-    none_res: dict[str, Any] = {
-        "active": False,
-        "kind": "none",
-        "label_trad": "",
-        "label_simp": "",
-        "positions": [],
-        "mask": 0,
-        "slot_type": "none",
-        "antonym_head_positions": [],
-        "is_vo_parallel": False,
-    }
-    if L not in (5, 7) or len(coarse_upos) < L or len(sem_masks) < L:
-        return none_res
+    del kb
+    from cento.profile.profiler import detect_self_pair
 
-    u = [min(11, max(0, int(coarse_upos[i]))) for i in range(L)]
-    s = [int(sem_masks[i]) for i in range(L)]
+    code_u8, sp_dict = detect_self_pair(
+        text,
+        word_spans=word_spans,
+        coarse_upos=coarse_upos,
+        sem_masks=sem_masks,
+        func_mask=func_mask,
+    )
+    out = dict(sp_dict)
+    out["mask"] = int(code_u8)
+    return out
 
-    # 1. Front 4-char `[0:2] <-> [2:4]` symmetric 2x2 self-pair (e.g. `花明/月暗`, `別易/會難`, `雲黯/天低`, `流水/落花`)
-    if len({text[0], text[1], text[2], text[3]}) == 4:
-        ant0 = lex_kb.is_antonym(text[0], text[2]) and text[0] not in _POLARITY_ONLY_CHARS
-        ant1 = lex_kb.is_antonym(text[1], text[3]) and text[1] not in _POLARITY_ONLY_CHARS
-        c02 = _DEFECT_UPOS_COMPAT[u[0]][u[2]]
-        c13 = _DEFECT_UPOS_COMPAT[u[1]][u[3]]
 
-        if (ant0 or ant1) and c02 >= 0.65 and c13 >= 0.65:
-            lbl_t = f"當句反義自對（{text[0:2]}↔{text[2:4]}）"
-            return {
-                "active": True,
-                "kind": "antonym",
-                "label_trad": lbl_t,
-                "label_simp": _T2S.convert(lbl_t),
-                "positions": [0, 1, 2, 3],
-                "mask": 1 | 4,
-                "slot_type": "front_2x2",
-                "antonym_head_positions": [0, 2] if ant0 else [1, 3],
-                "is_vo_parallel": False,
-            }
-
-        # Subject-predicate 2x2 (`雲黯/天低`, `鴉啼/影亂`, `風急/天高`, `渚清/沙白`; exclude transitive-verb
-        # `N1 + V_trans + [N2 + Adj]` clauses like `柳弄春柔` where `text[1]` manipulates object `[2:4]`)
-        _manip_trans_v1 = frozenset("弄拂吹折摘採開掩抱攜揮拍舉低推敲投掛捲舒傾倒看望見聞知")
-        is_sp_2x2 = (
-            u[0] in (0, 1)
-            and u[2] in (0, 1)
-            and u[1] in (2, 3)
-            and u[3] in (2, 3)
-            and not (u[1] == 2 and u[3] == 3 and text[1] in _manip_trans_v1)
-            and (s[0] & 0x3FFF) != 0
-            and (s[2] & 0x3FFF) != 0
-            and (_share_macro_domain(s[0], s[2]) or (u[1] == 3 and u[3] == 3))
-        )
-        # Modifier-noun 2x2 with adjectival/numeral modifiers (`流水/落花`, `白雲/青山`)
-        is_mn_2x2 = (
-            u[1] in (0, 1)
-            and u[3] in (0, 1)
-            and u[0] in (3, 5)
-            and u[2] in (3, 5)
-            and _share_macro_domain(s[1], s[3])
-        )
-        # Verb-complement / Verb-adjective 2x2 (`履堅/抱節`) or Verb-object (`尋章/摘句` flagged `is_vo_parallel`)
-        _vernacular_suffix_chars = frozenset("麼麽呢吧嗎哩箇個")
-        is_va_2x2 = (
-            u[0] == 2
-            and u[2] == 2
-            and u[1] == 3
-            and u[3] == 3
-            and text[1] not in _vernacular_suffix_chars
-            and text[3] not in _vernacular_suffix_chars
-        )
-        is_vo_2x2 = (
-            u[0] == 2
-            and u[2] == 2
-            and u[1] in (0, 1)
-            and u[3] in (0, 1)
-            and _share_macro_domain(s[1], s[3])
-        )
-        if is_sp_2x2 or is_mn_2x2 or is_va_2x2 or is_vo_2x2:
-            lbl_t = f"當句對舉（{text[0:2]}·{text[2:4]}）"
-            return {
-                "active": not is_vo_2x2,
-                "kind": "parallel",
-                "label_trad": lbl_t if not is_vo_2x2 else "",
-                "label_simp": _T2S.convert(lbl_t) if not is_vo_2x2 else "",
-                "positions": [0, 1, 2, 3],
-                "mask": (2 | 4) if not is_vo_2x2 else 0,
-                "slot_type": "front_2x2",
-                "antonym_head_positions": [],
-                "is_vo_parallel": is_vo_2x2,
-            }
-
-    # 2. Cross-slot 2x2 antonym self-pair (e.g. `何人-左手-作-右字` `[2:4] <-> [5:7]`, or 5-char `[0:2] <-> [3:5]`)
-    cross_candidates = ((2, 5), (0, 5), (0, 4)) if L == 7 else ((0, 3),)
-    for s1, s2 in cross_candidates:
-        if len({text[s1], text[s1 + 1], text[s2], text[s2 + 1]}) < 4:
-            continue
-        ant_h = lex_kb.is_antonym(text[s1], text[s2]) and text[s1] not in _POLARITY_ONLY_CHARS
-        ant_t = lex_kb.is_antonym(text[s1 + 1], text[s2 + 1]) and text[s1 + 1] not in _POLARITY_ONLY_CHARS
-        if (ant_h and _DEFECT_UPOS_COMPAT[u[s1 + 1]][u[s2 + 1]] >= 0.70) or (
-            ant_t and _DEFECT_UPOS_COMPAT[u[s1]][u[s2]] >= 0.70
-        ):
-            lbl_t = f"當句反義自對（{text[s1:s1 + 2]}↔{text[s2:s2 + 2]}）"
-            return {
-                "active": True,
-                "kind": "antonym",
-                "label_trad": lbl_t,
-                "label_simp": _T2S.convert(lbl_t),
-                "positions": [s1, s1 + 1, s2, s2 + 1],
-                "mask": 1 | 8,
-                "slot_type": f"cross_{s1}_{s2}",
-                "antonym_head_positions": [s1, s2] if ant_h else [s1 + 1, s2 + 1],
-                "is_vo_parallel": False,
-            }
-
-    # 3. Adjacent 2-char lexicalized antonym compound (`淺深`, `遠近`, `高低`, `興亡`, `悲歡`)
-    adj_starts = (4, 5, 2, 0) if L == 7 else (3, 2, 0)
-    for st in adj_starts:
-        if st + 1 < L and text[st] != text[st + 1]:
-            if (
-                lex_kb.is_antonym(text[st], text[st + 1])
-                and text[st] not in _POLARITY_ONLY_CHARS
-                and _DEFECT_UPOS_COMPAT[u[st]][u[st + 1]] >= 0.70
-            ):
-                lbl_t = f"句內反義並舉（{text[st:st + 2]}）"
-                return {
-                    "active": True,
-                    "kind": "antonym",
-                    "label_trad": lbl_t,
-                    "label_simp": _T2S.convert(lbl_t),
-                    "positions": [st, st + 1],
-                    "mask": 1 | 8,
-                    "slot_type": f"adj_{st}",
-                    "antonym_head_positions": [],
-                    "is_vo_parallel": False,
-                }
-
-    return none_res
+def _normalize_self_pair_slot(raw_slot: Any) -> str:
+    slot = str(raw_slot or SELF_PAIR_SLOT_NONE)
+    if slot == "front_2x2":
+        return SELF_PAIR_SLOT_HEAD_0_2
+    if slot in (SELF_PAIR_SLOT_HEAD_0_2, SELF_PAIR_SLOT_CROSS_2_5, SELF_PAIR_SLOT_CROSS_0_3):
+        return slot
+    return SELF_PAIR_SLOT_NONE
 
 
 def evaluate_pair_dangju(
@@ -726,16 +617,18 @@ def evaluate_pair_dangju(
     *,
     has_unmatched_repeat: bool = False,
 ) -> tuple[bool, set[int]]:
-    """Determine whether both lines form symmetric intra-line self-parallelism (`當句對`).
+    """Determine whether both lines form strict slot-symmetric intra-line self-parallelism (`當句對`).
 
     Returns `(is_dangju, relaxed_positions)`.
     """
     if has_unmatched_repeat:
         return False, set()
+    if not bool(up_sp.get("active", False)) or not bool(down_sp.get("active", False)):
+        return False, set()
 
-    u_slot = str(up_sp.get("slot_type", "none"))
-    d_slot = str(down_sp.get("slot_type", "none"))
-    if u_slot == "none" or d_slot == "none":
+    u_slot = _normalize_self_pair_slot(up_sp.get("slot_type"))
+    d_slot = _normalize_self_pair_slot(down_sp.get("slot_type"))
+    if u_slot == SELF_PAIR_SLOT_NONE or u_slot != d_slot:
         return False, set()
 
     u_kind = str(up_sp.get("kind", "none"))
@@ -743,24 +636,16 @@ def evaluate_pair_dangju(
     u_vo = bool(up_sp.get("is_vo_parallel", False))
     d_vo = bool(down_sp.get("is_vo_parallel", False))
 
-    if u_slot == "front_2x2" and d_slot == "front_2x2":
+    if u_slot == SELF_PAIR_SLOT_HEAD_0_2:
         # Award `當句對` if at least one side has intra-line antonym self-pair (`花明/月暗` vs `雲黯/天低`,
         # `別易/會難` vs `履堅/抱節`) OR both sides are non-VO subject-predicate / modifier-noun self-pairs!
         if (u_kind == "antonym" or d_kind == "antonym") or (not u_vo and not d_vo):
             return True, {0, 1, 2, 3}
         return False, set()
 
-    if u_slot == d_slot and (u_kind == "antonym" or d_kind == "antonym"):
-        pos_union = {int(p) for p in up_sp.get("positions", ())} | {
-            int(p) for p in down_sp.get("positions", ())
-        }
-        return True, pos_union
-
-    if u_slot.startswith("cross_") and d_slot.startswith("cross_") and u_kind == "antonym" and d_kind == "antonym":
-        pos_union = {int(p) for p in up_sp.get("positions", ())} | {
-            int(p) for p in down_sp.get("positions", ())
-        }
-        return True, pos_union
+    if u_slot in (SELF_PAIR_SLOT_CROSS_2_5, SELF_PAIR_SLOT_CROSS_0_3) and u_kind == "antonym" and d_kind == "antonym":
+        expected_pos = {2, 3, 5, 6} if u_slot == SELF_PAIR_SLOT_CROSS_2_5 else {0, 1, 3, 4}
+        return True, expected_pos
 
     return False, set()
 
@@ -920,6 +805,8 @@ def analyze_couplet_relations(
     tail_upos_compat: float | None = None,
     up_tail_is_part: bool | None = None,
     down_tail_is_part: bool | None = None,
+    has_homophone_borrow: bool = False,
+    tail_tone_valid: bool = True,
 ) -> DefectAnalysis:
     """Run full poetic defect & style judgement on an aligned upper/lower couplet."""
     lex_kb = kb or get_default_lexical_kb()
@@ -1149,8 +1036,12 @@ def analyze_couplet_relations(
         diagnostics.append(f"联间异位重字：{badge_t.split('：', 1)[1]}（-{d_cross:.2f}）")
 
     # 1b. Intra-line self-parallelism (`當句對`) evaluation
-    up_sp = detect_line_self_pair(up_text[:L], up_upos, up_sem_masks, kb=lex_kb)
-    dn_sp = detect_line_self_pair(down_text[:L], down_upos, down_sem_masks, kb=lex_kb)
+    up_sp = detect_line_self_pair(
+        up_text[:L], up_upos, up_sem_masks, kb=lex_kb, word_spans=up_spans, func_mask=up_func_mask
+    )
+    dn_sp = detect_line_self_pair(
+        down_text[:L], down_upos, down_sem_masks, kb=lex_kb, word_spans=down_spans, func_mask=down_func_mask
+    )
     dangju_active, dangju_positions = evaluate_pair_dangju(
         up_sp,
         dn_sp,
@@ -1624,14 +1515,14 @@ def analyze_couplet_relations(
             raw_anti = max(p_anti, rule_anti_conf) * struct_gate
             bonus_anti = float(min(1.0, max(0.15, raw_anti)))
 
-        # Primary structural grade (`工对` vs `宽对`) — tightened v0.4.0 gate:
+        # Primary structural grade (`工对` vs `宽对`) — tightened v0.5.0 gate:
         # 1. Zero hard defects;
         # 2. Tail modal particle parity & compatible tail (`>= 0.75` or borrow or dual particle);
-        # 3. `hard_mismatch_cnt == 0` (`<= 1` non-tail only when `dangju_active` or `borrow_pos_set`)
-        #    AND `broad_upos_cnt <= 1` (excluding tail color-state predicates like `翠/清`);
-        # 4. Phrase construction parity (`not construct_mismatch and not gongdui_phrase_mismatch`)
-        #    AND core nominal fine-domain coherence (`nominal_gongdui_ok`).
-        eff_sem = min(1.0, s_sem + (0.15 if borrow_pos_set else 0.0))
+        # 3. `hard_mismatch_cnt == 0` AND `broad_upos_cnt <= 1` (excluding tail color-state predicates like `翠/清`);
+        # 4. Phrase construction parity (`not construct_mismatch and not gongdui_phrase_mismatch`),
+        #    core nominal fine-domain coherence (`nominal_gongdui_ok`), AND no cross-domain homophone borrows
+        #    (`not has_homophone_borrow`: homophone borrows like `露↔鷺`, `珠→朱`, `楊→羊`, `鴻→紅` are `寬對 + 借對`).
+        eff_sem = float(s_sem)
         hard_gongdui_defects = (
             DEFECT_FULL_HEZHANG,
             DEFECT_PARTIAL_YIZHONG,
@@ -1646,10 +1537,12 @@ def analyze_couplet_relations(
             or (u_tail_part and d_tail_part)
         )
         can_be_gongdui = (
-            not any(d in defects for d in hard_gongdui_defects)
+            tail_tone_valid
+            and not any(d in defects for d in hard_gongdui_defects)
             and not topo_mismatch_detected
             and not construct_mismatch
             and not gongdui_phrase_mismatch
+            and not has_homophone_borrow
             and nominal_gongdui_ok
             and not same_pos_collisions
             and eff_mismatch_cnt == 0
@@ -1658,7 +1551,13 @@ def analyze_couplet_relations(
         )
         if can_be_gongdui and s_syn >= 0.72 and eff_sem >= 0.68:
             styles.insert(0, STYLE_GONGDUI)
-        elif s_syn >= 0.48 and eff_sem >= 0.34:
+        elif (s_syn >= 0.48 and eff_sem >= 0.34) or (
+            STYLE_JIEDUI in styles
+            and eff_mismatch_cnt <= 1
+            and not tail_part_mismatch
+            and not topo_mismatch_detected
+            and s_syn >= 0.25
+        ):
             styles.insert(0, STYLE_KUANDUI)
 
     # 6. Build per-position `relation_tag` in `{"#", "=", "↔", "⟳", "虚字", ""}`

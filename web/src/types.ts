@@ -33,6 +33,34 @@ export interface ProfileChar {
   sem_classes_simp: string[]
 }
 
+export type WordStructureTrad =
+  | '偏正'
+  | '主謂'
+  | '動賓'
+  | '並列'
+  | '動補'
+  | '數名'
+  | '介賓'
+  | '聯綿'
+  | '領字'
+  | '虛詞'
+  | '單字'
+
+export type WordStructureSimp =
+  | '偏正'
+  | '主谓'
+  | '动宾'
+  | '并列'
+  | '动补'
+  | '数名'
+  | '介宾'
+  | '联绵'
+  | '领字'
+  | '虚词'
+  | '单字'
+
+export type SelfPairSlotType = 'none' | 'head_0_2' | 'cross_2_5' | 'cross_0_3'
+
 export interface ProfileWord {
   span: [number, number]
   text_trad: string
@@ -40,16 +68,18 @@ export interface ProfileWord {
   upos: string
   upos_label_trad: string
   upos_label_simp: string
-  structure_trad: string
-  structure_simp: string
+  structure_trad: WordStructureTrad | (string & {})
+  structure_simp: WordStructureSimp | (string & {})
 }
 
 export interface SelfPairInfo {
   active: boolean
   kind: 'none' | 'antonym' | 'parallel'
+  slot_type?: SelfPairSlotType | (string & {})
   label_trad: string
   label_simp: string
   positions: number[]
+  is_vo_parallel?: boolean
 }
 
 export interface ProfileEvent {

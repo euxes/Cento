@@ -1191,6 +1191,8 @@ const PHRASE_STRUCTURE_LABELS = new Set([
   '数名',
   '介賓',
   '介宾',
+  '聯綿',
+  '联绵',
   '領字',
   '领字',
 ])

@@ -177,6 +177,37 @@ class ProfileCharDict(TypedDict):
     sem_classes_simp: list[str]
 
 
+WordStructureTrad = Literal[
+    "偏正",
+    "主謂",
+    "動賓",
+    "並列",
+    "動補",
+    "數名",
+    "介賓",
+    "聯綿",
+    "領字",
+    "虛詞",
+    "單字",
+]
+
+WordStructureSimp = Literal[
+    "偏正",
+    "主谓",
+    "动宾",
+    "并列",
+    "动补",
+    "数名",
+    "介宾",
+    "联绵",
+    "领字",
+    "虚词",
+    "单字",
+]
+
+SelfPairSlotType = Literal["none", "head_0_2", "cross_2_5", "cross_0_3"]
+
+
 class ProfileWordDict(TypedDict):
     span: list[int]
     text_trad: str
@@ -184,16 +215,18 @@ class ProfileWordDict(TypedDict):
     upos: str
     upos_label_trad: str
     upos_label_simp: str
-    structure_trad: str
-    structure_simp: str
+    structure_trad: WordStructureTrad | str
+    structure_simp: WordStructureSimp | str
 
 
 class SelfPairDict(TypedDict):
     active: bool
     kind: Literal["none", "antonym", "parallel"]
+    slot_type: NotRequired[SelfPairSlotType | str]
     label_trad: str
     label_simp: str
     positions: list[int]
+    is_vo_parallel: NotRequired[bool]
 
 
 class ProfileEventDict(TypedDict):

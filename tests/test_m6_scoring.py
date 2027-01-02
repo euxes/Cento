@@ -1233,4 +1233,215 @@ def test_v040_poetics_overhaul_all_gates() -> None:
             assert forbidden not in joined
 
 
+def test_v050_poetics_overhaul_issue10_and_issue11_unit_gates() -> None:
+    """Hard unit & LineProfiler regression gates for v0.5.0 (Issue #10 Bugs 1-5 & Issue #11 §4)."""
+    from cento.constants import (
+        MODELS_DIR,
+        SELF_PAIR_SLOT_CROSS_0_3,
+        SELF_PAIR_SLOT_CROSS_2_5,
+        SELF_PAIR_SLOT_NONE,
+        SEM_BIT_COLOR_LIGHT,
+        SEM_BIT_EMOTION_SENSE,
+        SEM_BIT_GEOGRAPHY,
+        SEM_BIT_HUMAN_BODY,
+        STYLE_DANGJU,
+        STYLE_KUANDUI,
+        WORD_STRUCTURE_LIANMIAN_SIMP,
+        WORD_STRUCTURE_LIANMIAN_TRAD,
+    )
+    from cento.scoring.defects import detect_line_self_pair, evaluate_pair_dangju
+
+    # 0. Slot-symmetry strictness on `evaluate_pair_dangju` (rejects cross-slot mismatch & legacy `cross_0_5`)
+    sp_c25 = {"active": True, "kind": "antonym", "slot_type": SELF_PAIR_SLOT_CROSS_2_5, "positions": [2, 3, 5, 6]}
+    sp_c03 = {"active": True, "kind": "antonym", "slot_type": SELF_PAIR_SLOT_CROSS_0_3, "positions": [0, 1, 3, 4]}
+    sp_legacy_05 = {"active": True, "kind": "antonym", "slot_type": "cross_0_5", "positions": [0, 1, 5, 6]}
+    sp_inactive = {"active": False, "kind": "antonym", "slot_type": SELF_PAIR_SLOT_CROSS_2_5, "positions": [2, 3, 5, 6]}
+    assert evaluate_pair_dangju(sp_c25, sp_c25) == (True, {2, 3, 5, 6})
+    assert evaluate_pair_dangju(sp_c03, sp_c03) == (True, {0, 1, 3, 4})
+    assert evaluate_pair_dangju(sp_c25, sp_c03) == (False, set())
+    assert evaluate_pair_dangju(sp_c25, sp_legacy_05) == (False, set())
+    assert evaluate_pair_dangju(sp_legacy_05, sp_legacy_05) == (False, set())
+    assert evaluate_pair_dangju(sp_c25, sp_inactive) == (False, set())
+
+    if not (MODELS_DIR / "upos_int8.onnx").is_file():
+        pytest.skip("upos_int8.onnx not yet built")
+
+    from cento.profile.profiler import LineProfiler
+
+    prof = LineProfiler()
+    scorer = CoupletScorer()
+
+    # 1. Bug 1: Single-source-of-truth `self_pair`, zero false `當句對`, and symmetric `當句對` affinity ranking
+    q_heren = prof.profile_line("何人左手作右字")
+    assert q_heren.self_pair["active"] is True
+    assert q_heren.self_pair["slot_type"] == SELF_PAIR_SLOT_CROSS_2_5
+
+    for pseudo_line in ("先師當年末後句", "六一先生入後碑", "繫肘方書識是非", "曾讀前書笑古今"):
+        p_ps = prof.profile_line(pseudo_line)
+        assert p_ps.self_pair["active"] is False, pseudo_line
+        assert p_ps.self_pair["slot_type"] == SELF_PAIR_SLOT_NONE, pseudo_line
+        sp_delegated = detect_line_self_pair(p_ps.norm_text, p_ps.coarse_upos, p_ps.sem_masks)
+        assert sp_delegated["active"] is False and sp_delegated["slot_type"] == SELF_PAIR_SLOT_NONE
+        exp_ps = scorer.explain_pair(q_heren, p_ps, rerank_out={"s_syn": 0.90, "s_sem": 0.85})
+        assert STYLE_DANGJU not in exp_ps["styles"], pseudo_line
+
+    exp_xizhou = scorer.explain_pair(
+        q_heren,
+        prof.profile_line("繫肘方書識是非"),
+        rerank_out={"s_syn": 0.956, "s_sem": 0.931},
+    )
+    assert STYLE_DANGJU not in exp_xizhou["styles"]
+
+    for true_dj_line, rr_stub in (
+        ("無騎北將服南官", {"s_syn": 0.700, "s_sem": 0.594}),
+        ("不見前賢畏後生", {"s_syn": 0.702, "s_sem": 0.606}),
+        ("莫似北客歌南風", {"s_syn": 0.878, "s_sem": 0.814}),
+    ):
+        p_dj = prof.profile_line(true_dj_line)
+        assert p_dj.self_pair["active"] is True and p_dj.self_pair["slot_type"] == SELF_PAIR_SLOT_CROSS_2_5
+        exp_dj = scorer.explain_pair(q_heren, p_dj, rerank_out=rr_stub)
+        assert STYLE_DANGJU in exp_dj["styles"], true_dj_line
+        assert exp_dj["total_score"] > exp_xizhou["total_score"], (
+            f"{true_dj_line} ({exp_dj['total_score']}) failed to beat 繫肘方書識是非 ({exp_xizhou['total_score']})"
+        )
+
+    # 2. Bug 2: Tail-3 `3-char attributive NP (舊湖海)` vs `1+2 verbal/prep lead (困路岐/葬洛陽)` gate
+    q_shijun = prof.profile_line("使君家世旧湖海")
+    assert list(q_shijun.segments) == ["2-2-3"]
+    assert q_shijun.words[-1]["text_trad"] == "舊湖海" and q_shijun.words[-1]["structure_trad"] == "偏正"
+
+    for vo_tail_line in ("白首儒生困路岐", "熊耳宗師葬洛陽"):
+        exp_vo = scorer.explain_pair(
+            q_shijun,
+            prof.profile_line(vo_tail_line),
+            rerank_out={"s_syn": 0.962, "s_sem": 0.952},
+        )
+        assert STYLE_GONGDUI not in exp_vo["styles"], vo_tail_line
+        assert STYLE_KUANDUI in exp_vo["styles"], vo_tail_line
+        assert exp_vo["char_grid"][4]["upos_match"] is False, vo_tail_line
+
+    # 5-char tail-3 `[2:5]` attributive NP (`古少林`) vs `1+2` VO (`葬洛陽`) must also downgrade to `寬對`
+    up_5_np = _mk_line(
+        "家世舊湖海",
+        (1, 2, 2, 1, 2),
+        (0, 0, 3, 0, 0),
+        (32, 4, 32768, 2, 2),
+        role="up",
+    )
+    dn_5_vo = _mk_line(
+        "儒生困路岐",
+        (1, 1, 2, 2, 1),
+        (0, 0, 2, 0, 0),
+        (256, 256, 32768, 2, 2),
+        role="down",
+    )
+    exp_5_split = scorer.explain_pair(up_5_np, dn_5_vo, rerank_out={"s_syn": 0.95, "s_sem": 0.93})
+    assert STYLE_GONGDUI not in exp_5_split["styles"]
+    assert exp_5_split["char_grid"][2]["upos_match"] is False
+
+    # 3. Bug 3: `砌下落梅如雪亂` simile verb-object (`如雪 = VERB / 動賓`) & `檻前輕浪帶鷗來` `工對`
+    q_qixia = prof.profile_line("砌下落梅如雪亂")
+    ruxue_w = next(w for w in q_qixia.words if w["text_trad"] == "如雪")
+    assert ruxue_w["upos"] == "VERB" and ruxue_w["structure_trad"] == "動賓"
+    exp_jianqian = scorer.explain_pair(
+        q_qixia,
+        prof.profile_line("檻前輕浪帶鷗來"),
+        rerank_out={"s_syn": 0.97, "s_sem": 0.94},
+    )
+    assert exp_jianqian["tier"] == "T0"
+    assert exp_jianqian["defects"] == []
+    assert all(c["upos_match_level"] == "exact" for c in exp_jianqian["char_grid"])
+    assert exp_jianqian["total_score"] >= 0.90
+
+    # 4. Bug 4: Lianmian vs `ADV+VERB` gate, removal of `borrow_hits` low-sem masking, and homophone borrow cap
+    q_xiehou = prof.profile_line("邂逅孤豚笑肥牛")
+    assert [q_xiehou.chars[0].upos, q_xiehou.chars[1].upos] == ["VERB", "VERB"]
+    assert q_xiehou.words[0]["structure_trad"] == WORD_STRUCTURE_LIANMIAN_TRAD
+    assert q_xiehou.words[0]["structure_simp"] == WORD_STRUCTURE_LIANMIAN_SIMP
+    assert "天文" not in q_xiehou.chars[6].sem_classes
+
+    exp_xingkan = scorer.explain_pair(
+        q_xiehou,
+        prof.profile_line("行看勁氣噓長虹"),
+        rerank_out={"s_syn": 0.92, "s_sem": 0.88},
+    )
+    assert STYLE_GONGDUI not in exp_xingkan["styles"]
+    assert STYLE_KUANDUI in exp_xingkan["styles"]
+
+    exp_yining = scorer.explain_pair(
+        q_xiehou,
+        prof.profile_line("已凝重露資清氣"),
+        rerank_out={"s_syn": 0.357, "s_sem": 0.269},
+    )
+    assert STYLE_GONGDUI not in exp_yining["styles"]
+    assert exp_yining["styles"] == [STYLE_KUANDUI, STYLE_JIEDUI]
+    assert exp_yining["s_sem"] < 0.45  # Model low s_sem=0.269 is NEVER masked to 0.979 by `露` borrow!
+
+    # Cross-domain homophone borrows (`珠→朱`, `楊→羊`, `鴻→紅`) remain `寬對 + 借對` even at high model scores
+    for u_hb, d_hb in (
+        ("馬驕珠汗落", "胡舞白題斜"),
+        ("廚人具雞黍", "稚子摘楊梅"),
+        ("談笑有鴻儒", "往來無白丁"),
+    ):
+        exp_hb = scorer.explain_pair(
+            prof.profile_line(u_hb),
+            prof.profile_line(d_hb),
+            rerank_out={"s_syn": 0.96, "s_sem": 0.94, "p_anti": 0.82 if u_hb == "談笑有鴻儒" else 0.05},
+        )
+        assert STYLE_GONGDUI not in exp_hb["styles"], (u_hb, d_hb)
+        assert STYLE_KUANDUI in exp_hb["styles"] and STYLE_JIEDUI in exp_hb["styles"], (u_hb, d_hb)
+
+    # Same-character polysemy borrow (`白首` literal color vs `青山`) with clean syntax, aligned nominal domains & high s_sem CAN win `工對`
+    up_poly = _mk_line(
+        "白首戀松竹",
+        (2, 2, 2, 1, 2),
+        (3, 0, 2, 0, 0),
+        (SEM_BIT_HUMAN_BODY, SEM_BIT_HUMAN_BODY, 32768, SEM_BIT_FLORA, SEM_BIT_FLORA),
+        role="up",
+    )
+    dn_poly = _mk_line(
+        "青山多桂蘭",
+        (1, 1, 1, 2, 1),
+        (3, 0, 2, 0, 0),
+        (SEM_BIT_COLOR_LIGHT, SEM_BIT_GEOGRAPHY, 32768, SEM_BIT_FLORA, SEM_BIT_FLORA),
+        role="down",
+    )
+    exp_poly = scorer.explain_pair(up_poly, dn_poly, rerank_out={"s_syn": 0.95, "s_sem": 0.90})
+    assert STYLE_GONGDUI in exp_poly["styles"] and STYLE_JIEDUI in exp_poly["styles"]
+
+    # 5. Bug 5: `0x7FFF` (`SEM_BIT_EMOTION_SENSE`) & tail-2 modifier exemption (`山光悅鳥性 / 潭影空人心` + 7-char `i == 5`)
+    exp_shanguang = scorer.explain_pair(
+        prof.profile_line("山光悅鳥性"),
+        prof.profile_line("潭影空人心"),
+        rerank_out={"s_syn": 0.962, "s_sem": 0.933},
+    )
+    assert STYLE_GONGDUI in exp_shanguang["styles"]
+    assert exp_shanguang["char_grid"][4]["sem_match"] is True
+    assert exp_shanguang["char_grid"][4]["relation_tag"] == "#"
+
+    # 7-char `2-2-1-2` tail-2 (`i == 5`) with `SEM_BIT_EMOTION_SENSE` head noun (`鳥性 / 人心`)
+    up_7_emo = {
+        **_mk_line(
+            "松風清曉悅鳥性",
+            (1, 1, 1, 2, 2, 2, 2),
+            (0, 0, 3, 0, 2, 0, 0),
+            (SEM_BIT_FLORA, SEM_BIT_ASTRONOMY, SEM_BIT_COLOR_LIGHT, SEM_BIT_SEASON_TIME, 32768, SEM_BIT_FAUNA, SEM_BIT_EMOTION_SENSE),
+            role="up",
+        ),
+        "rhythm_id": 8,
+    }
+    dn_7_emo = {
+        **_mk_line(
+            "竹露寒秋空人心",
+            (2, 2, 1, 1, 1, 1, 1),
+            (0, 0, 3, 0, 2, 0, 0),
+            (SEM_BIT_FLORA, SEM_BIT_ASTRONOMY, SEM_BIT_ACTION_STATE | SEM_BIT_SEASON_TIME, SEM_BIT_SEASON_TIME, 32768, SEM_BIT_HUMAN_BODY, SEM_BIT_EMOTION_SENSE | SEM_BIT_HUMAN_BODY),
+            role="down",
+        ),
+        "rhythm_id": 8,
+    }
+    exp_7_emo = scorer.explain_pair(up_7_emo, dn_7_emo, rerank_out={"s_syn": 0.95, "s_sem": 0.91})
+    assert STYLE_GONGDUI in exp_7_emo["styles"]
+
+
 
