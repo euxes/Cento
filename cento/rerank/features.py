@@ -27,9 +27,37 @@ from cento.constants import (
     CROSS_ENCODER_MAX_LENGTH,
     FUNCTION_UPOS_IDS,
     MAX_LINE_LEN,
+    SEM_BIT_ACTION_STATE,
+    SEM_BIT_ARCHITECTURE,
+    SEM_BIT_ARTIFACT,
+    SEM_BIT_ASTRONOMY,
+    SEM_BIT_EMOTION_SENSE,
+    SEM_BIT_FAUNA,
+    SEM_BIT_FLORA,
+    SEM_BIT_FOOD_GEM,
+    SEM_BIT_GEOGRAPHY,
+    SEM_BIT_HUMAN_BODY,
+    SEM_BIT_LIT_OFFICE,
+    SEM_BIT_SEASON_TIME,
 )
 
 EXPLICIT_FEAT_DIM: int = 18
+
+_NON_ACTION_SEM_MASK: int = 0x7FFF
+_MACRO_NATURE: int = (
+    SEM_BIT_ASTRONOMY | SEM_BIT_GEOGRAPHY | SEM_BIT_SEASON_TIME | SEM_BIT_FLORA | SEM_BIT_FAUNA
+)
+_MACRO_MATERIAL: int = SEM_BIT_ARCHITECTURE | SEM_BIT_ARTIFACT | SEM_BIT_FOOD_GEM
+_MACRO_HUMAN: int = SEM_BIT_HUMAN_BODY | SEM_BIT_LIT_OFFICE | SEM_BIT_EMOTION_SENSE
+
+# Lexicalized 2-char internal antonym / cliché compounds that are NOT symmetric intra-line self-pairs
+_LEXICAL_CLICHE_COMPOUNDS: frozenset[str] = frozenset(
+    {
+        "是非", "古今", "興亡", "得失", "死生", "生死", "榮辱", "悲歡", "離合",
+        "淺深", "深淺", "遠近", "長短", "早晚", "有無", "多少", "高低", "寒暑",
+        "盛衰", "浮沉", "升沉", "去留", "行藏", "進退", "成敗", "利害", "虛實",
+    }
+)
 
 # Classical 2-char historical toponyms (`PROPN=1`, Geo+Proper mask `0x2002 = 8194`)
 # ensuring compound toponyms like `月支` / `灞陵` receive exact 1.0 explicit alignment on both characters.
@@ -122,6 +150,21 @@ def extract_line_view(prof: Any) -> dict[str, Any]:
     else:
         neg_flag = 1 if bool(has_neg) else 0
 
+    sp_mask_raw = _get_field(prof, "self_pair_mask", default=None)
+    if sp_mask_raw is not None:
+        sp_mask = int(sp_mask_raw) & 0x0F
+    else:
+        sp_obj = _get_field(prof, "self_pair", default=None)
+        if isinstance(sp_obj, dict) and sp_obj.get("active"):
+            k_str = str(sp_obj.get("kind", "none"))
+            k_b = 1 if k_str == "antonym" else (2 if k_str == "parallel" else 0)
+            st_str = str(sp_obj.get("slot_type", ""))
+            pos_s = {int(x) for x in (sp_obj.get("positions") or ())}
+            s_b = 4 if (st_str == "head_0_2" or {0, 1, 2, 3}.issubset(pos_s)) else (8 if pos_s else 0)
+            sp_mask = (k_b | s_b) & 0x0F
+        else:
+            sp_mask = 0
+
     return {
         "text": text,
         "length": length,
@@ -131,6 +174,7 @@ def extract_line_view(prof: Any) -> dict[str, Any]:
         "rhythm_id": rhythm_id,
         "intra_topo_id": intra_topo_id,
         "neg_flag": neg_flag,
+        "self_pair_mask": sp_mask,
     }
 
 
@@ -225,6 +269,87 @@ def build_explicit_features_batch(
     feats[:, 0:7] = UPOS_COMPAT_LUT[up_upos, down_upos] * valid_pos
     # 7..13: Per-position 16-bit semantic mask intersection
     feats[:, 7:14] = ((up_sem & down_sem) != 0).astype(np.float32) * valid_pos
+
+    from cento.profile.upos import CLASSICAL_LIANMIAN_UPOS
+
+    # Construction-aware & nominal fine/macro-domain refinement (in-place over dims 0..13)
+    for i in range(n):
+        L = int(lengths[i])
+        if L not in (5, 7):
+            continue
+        u_txt = up_views[i]["text"]
+        d_txt = down_views[i]["text"]
+        uu = up_upos[i]
+        du = down_upos[i]
+        us = up_sem[i]
+        ds = down_sem[i]
+
+        # 1) Pure nominal slots (`NOUN/PROPN` vs `NOUN/PROPN`): prevent generic `ACTION_STATE (0x8000)` bleed
+        #    and distinguish fine-domain match (1.0) vs classical macro-domain Kuandui (0.45) vs orthogonal (0.0)
+        for k in range(L):
+            if uu[k] in (0, 1) and du[k] in (0, 1):
+                su_nom = int(us[k]) & _NON_ACTION_SEM_MASK
+                sd_nom = int(ds[k]) & _NON_ACTION_SEM_MASK
+                if (su_nom & sd_nom) != 0:
+                    feats[i, 7 + k] = 1.0
+                elif (
+                    ((su_nom & _MACRO_NATURE) and (sd_nom & _MACRO_NATURE))
+                    or ((su_nom & _MACRO_MATERIAL) and (sd_nom & _MACRO_MATERIAL))
+                    or ((su_nom & _MACRO_HUMAN) and (sd_nom & _MACRO_HUMAN))
+                ):
+                    feats[i, 7 + k] = 0.45
+                else:
+                    feats[i, 7 + k] = 0.0
+
+        # 2) Disyllabic attributive modifier-noun heads at beats 0 and 2 (`浮世 [3,0]` <-> `暮年 [0,0]`)
+        for b_pos in (0, 2):
+            if b_pos + 1 < L and uu[b_pos + 1] in (0, 1) and du[b_pos + 1] in (0, 1):
+                if uu[b_pos] in (0, 1, 3) and du[b_pos] in (0, 1, 3):
+                    if feats[i, b_pos] < 0.90:
+                        feats[i, b_pos] = 0.90
+
+        # 3) Tail-3 attributive nominal (`ADJ+N+N`, e.g. `舊湖海/古少林/小樓臺`) vs `1+2` transitive lead verb (`困路岐/葬洛陽`)
+        t3 = L - 3
+        if uu[t3 + 1] in (0, 1) and uu[t3 + 2] in (0, 1) and du[t3 + 1] in (0, 1) and du[t3 + 2] in (0, 1):
+            u_attr = uu[t3] in (0, 1, 3)
+            d_attr = du[t3] in (0, 1, 3)
+            u_lead = uu[t3] in (2, 7, 8)
+            d_lead = du[t3] in (2, 7, 8)
+            if u_attr and d_attr:
+                if feats[i, t3] < 0.92:
+                    feats[i, t3] = 0.92
+            elif (uu[t3] == 3 and d_lead) or (du[t3] == 3 and u_lead):
+                feats[i, t3] = 0.15
+                feats[i, 7 + t3] = 1.0 if ((int(us[t3]) & int(ds[t3]) & _NON_ACTION_SEM_MASK) != 0) else 0.0
+
+        # 4) Indivisible Lianmian head (`邂逅/徘徊`) vs decomposable `ADV/AUX + VERB` (`行看/已凝`)
+        if len(u_txt) == L and len(d_txt) == L:
+            u_lm0 = u_txt[:2] in CLASSICAL_LIANMIAN_UPOS
+            d_lm0 = d_txt[:2] in CLASSICAL_LIANMIAN_UPOS
+            if u_lm0 != d_lm0:
+                other_u = du if u_lm0 else uu
+                if other_u[0] in (4, 6, 7, 8) and other_u[1] == 2:
+                    feats[i, 0] = min(feats[i, 0], 0.18)
+                    feats[i, 7] = 1.0 if ((int(us[0]) & int(ds[0]) & _NON_ACTION_SEM_MASK) != 0) else 0.0
+
+        # 5) Symmetric intra-line `self_pair` slot alignment vs asymmetric sentence-final cliché compound (`是非/古今`)
+        u_sp = int(up_views[i]["self_pair_mask"])
+        d_sp = int(down_views[i]["self_pair_mask"])
+        if u_sp != 0 and d_sp != 0 and (u_sp & 0x0C) == (d_sp & 0x0C):
+            for k in range(L):
+                if feats[i, k] < 0.82:
+                    feats[i, k] = 0.82
+            sp_slots = (0, 1, 2, 3) if (u_sp & 0x04) else ((2, 3, 5, 6) if L == 7 else (0, 1, 3, 4))
+            for k in sp_slots:
+                if feats[i, 7 + k] < 0.85:
+                    feats[i, 7 + k] = 0.85
+        elif (u_sp & 0x08) != (d_sp & 0x08):
+            non_sp_txt = d_txt if (u_sp & 0x08) else u_txt
+            if len(non_sp_txt) == L and non_sp_txt[L - 2 : L] in _LEXICAL_CLICHE_COMPOUNDS:
+                feats[i, L - 2] *= 0.45
+                feats[i, L - 1] *= 0.45
+                feats[i, 7 + L - 2] = 0.0
+                feats[i, 7 + L - 1] = 0.0
 
     # 14: Rhythm match
     up_rhy = np.array([v["rhythm_id"] for v in up_views], dtype=np.int32)

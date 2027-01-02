@@ -174,8 +174,8 @@ def _quantize_reranker_7bit_avx2_safe(
                         cidx = np.sort(cidx[np.argsort(cp[cidx])[-max_outliers:]])
                     act_outliers[aname] = cidx.astype(np.int64)
                     masked_flat[:, cidx] = 0.0
-                gmin = np.float32(min(-1e-3, float(masked_flat.min()) * 1.08))
-                gmax = np.float32(max(1e-3, float(masked_flat.max()) * 1.08))
+                gmin = np.float32(min(-1e-3, float(masked_flat.min()) * 1.15))
+                gmax = np.float32(max(1e-3, float(masked_flat.max()) * 1.15))
                 act_bounds[aname] = (gmin, gmax, int(arr.ndim))
 
         new_nodes: list[onnx.NodeProto] = []
@@ -341,14 +341,19 @@ def export_reranker_onnx_int8(
         "山光悅鳥性", "三星白蘭地", "流水落花春去也", "流水落花春去也", "天馬來出月支窟",
         "流水落花春去也", "席上笑談成秀句", "無邊落木蕭蕭下", "暮年作吏寧長策", "天馬來出月支窟",
         "砌下落梅如雪亂", "花明月暗籠輕霧", "醉鄉路穩宜頻到", "流水落花春去也", "身無彩鳳雙飛翼", "兩個黃鸝鳴翠柳",
+        "即從巴峽穿巫峽", "酒債尋常行處有", "蟬噪林逾靜", "獨有英雄驅虎豹",
     )
     cal_v = (
         "潭影空人心", "五月黃梅天", "玉氣珠光夜索然", "遙堤煙草故依然", "淮雲飛度浙中山",
         "長生宮殿花開了", "浮世除詩盡強名", "每歲茲辰細細斟", "浮世除詩盡強名", "春風飲餞灞陵原",
         "亭高望遠破天慳", "煙淡煙濃遠近秋", "風情漸老見春羞", "遠山高樹思悠哉", "心有靈犀一點通", "一行白鷺上青天",
+        "便下襄陽向洛陽", "人生七十古來稀", "鳥鳴山更幽", "更無豪傑怕熊羆",
     )
     cal_ids, cal_mask, cal_type = tokenizer.encode_pairs(cal_u, cal_v)
-    cal_feats = np.full((len(cal_u), EXPLICIT_FEAT_DIM), 0.5, dtype=np.float32)
+    rng_cal = np.random.default_rng(17)
+    cal_feats = rng_cal.uniform(0.0, 1.0, size=(len(cal_u), EXPLICIT_FEAT_DIM)).astype(np.float32)
+    cal_feats[0] = 1.0
+    cal_feats[1] = 0.0
 
     with tempfile.TemporaryDirectory(prefix="cento_onnx_export_", dir="/tmp") as tmpdir:
         fp32_path = Path(tmpdir) / "reranker_fp32.onnx"
@@ -408,6 +413,37 @@ def export_reranker_onnx_int8(
     )[0]
     max_abs_diff = float(np.max(np.abs(pt_out - ort_out)))
 
+    # Verify strict `B=1` vs `B=32` batch invariance (AGENTS.md Rule 8: zero-weight sentinel locks scale/zero_point)
+    inv_u = list(cal_u) + list(cal_u[: 32 - len(cal_u)])
+    inv_v = list(cal_v) + list(cal_v[: 32 - len(cal_v)])
+    inv_ids, inv_mask, inv_type = tokenizer.encode_pairs(inv_u, inv_v)
+    inv_feats = np.vstack([cal_feats, cal_feats[: 32 - len(cal_u)]]).astype(np.float32)
+    out_b32 = sess.run(
+        ["probs"],
+        {
+            "input_ids": inv_ids,
+            "attention_mask": inv_mask,
+            "token_type_ids": inv_type,
+            "explicit_feats": inv_feats,
+        },
+    )[0]
+    b1_diffs: list[float] = []
+    for k_i in range(8):
+        out_b1 = sess.run(
+            ["probs"],
+            {
+                "input_ids": inv_ids[k_i : k_i + 1],
+                "attention_mask": inv_mask[k_i : k_i + 1],
+                "token_type_ids": inv_type[k_i : k_i + 1],
+                "explicit_feats": inv_feats[k_i : k_i + 1],
+            },
+        )[0][0]
+        b1_diffs.append(float(np.max(np.abs(out_b1 - out_b32[k_i]))))
+    batch_1_vs_32_max_diff = float(max(b1_diffs))
+    assert batch_1_vs_32_max_diff <= 1e-6, (
+        f"ONNX reranker B=1 vs B=32 batch-invariance drift ({batch_1_vs_32_max_diff:.8f}) exceeded 1e-6!"
+    )
+
     # Benchmark 120 pairs on pure CPU
     bench_ids = np.tile(dummy_ids[:1].numpy(), (benchmark_batch_size, 1))
     bench_mask = np.tile(dummy_mask[:1].numpy(), (benchmark_batch_size, 1))
@@ -439,6 +475,7 @@ def export_reranker_onnx_int8(
         "vocab_path": str(vocab_out_path),
         "size_mb": round(size_mb, 2),
         "max_abs_diff_vs_fp32": round(max_abs_diff, 5),
+        "batch_1_vs_32_max_abs_diff": round(batch_1_vs_32_max_diff, 8),
         "cpu_threads": sess_opts.intra_op_num_threads,
         "batch_120_median_ms": round(median_ms, 2),
         "batch_120_p95_ms": round(p95_ms, 2),

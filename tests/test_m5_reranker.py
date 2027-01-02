@@ -131,11 +131,12 @@ def test_multitask_loss_and_onnx_reranker_error_paths(tmp_path: Path) -> None:
     loss.backward()
     assert metrics["loss_total"] > 0.0
 
-    # Export temporary ONNX INT8 and verify runtime slot reversal & `<120ms` 120-pair CPU inference
+    # Export temporary ONNX INT8 and verify runtime slot reversal, `B=1 vs B=32` batch invariance & `<120ms` 120-pair CPU inference
     onnx_file = tmp_path / "reranker_int8.onnx"
     export_stats = export_reranker_onnx_int8(model, output_onnx_path=onnx_file)
     assert onnx_file.is_file()
     assert export_stats["batch_120_median_ms"] < 120.0
+    assert export_stats["batch_1_vs_32_max_abs_diff"] <= 1e-6
 
     reranker = OnnxReranker(onnx_file)
     assert reranker.score_pairs({"norm_text": "山光悅鳥性", "inferred_role": "up"}, []) == []
@@ -227,3 +228,109 @@ def test_production_onnx_model_and_s5_gates_when_trained() -> None:
         times_ms.append((time.perf_counter() - t0) * 1000.0)
     assert len(outs) == 120
     assert float(np.median(times_ms)) < 120.0
+
+    # Verify strict `B=1` vs `B=32` batch invariance on production `reranker_int8.onnx`
+    b1_res = reranker.score_pairs(q_prof, [cand_prof], ccpoem_cos=[0.42])[0]
+    b32_res = reranker.score_pairs(q_prof, [cand_prof] * 32, ccpoem_cos=[0.42] * 32)[0]
+    for k_out in RERANK_OUTPUT_KEYS:
+        assert abs(b1_res[k_out] - b32_res[k_out]) <= 1e-6, f"Batch drift on {k_out}: {b1_res[k_out]} vs {b32_res[k_out]}"
+
+
+def test_v050_construction_explicit_features_and_adversarial_rerank_anchors() -> None:
+    """Issue #10 & #11 §7.3: Verify construction-aware 18d features and production reranker rankings."""
+    # 1. Tail-3 `ADJ+N+N` (`舊湖海`) vs `2-2-3` (`古少林`) vs `1+2` lead-verb (`困路岐`)
+    u_223 = {
+        "norm_text": "使君家世舊湖海",
+        "length": 7,
+        "coarse_upos": [0, 0, 0, 0, 3, 0, 0],
+        "sem_masks": [33024, 768, 544, 516, 32768, 2, 2],
+        "rhythm_id": 8,
+    }
+    d_223_good = {
+        "norm_text": "禪老家風古少林",
+        "length": 7,
+        "coarse_upos": [0, 0, 0, 0, 3, 1, 1],
+        "sem_masks": [768, 1280, 544, 513, 32772, 8194, 8194],
+        "rhythm_id": 8,
+    }
+    d_12_bad = {
+        "norm_text": "白首儒生困路岐",
+        "length": 7,
+        "coarse_upos": [0, 0, 0, 0, 2, 0, 0],
+        "sem_masks": [2560, 1280, 768, 33280, 32768, 4098, 2],
+        "rhythm_id": 8,
+    }
+    ef_pair = build_explicit_features_batch([u_223, u_223], [d_223_good, d_12_bad], ccpoem_cos=[0.35, 0.35])
+    assert ef_pair[0, 4] >= 0.92
+    assert ef_pair[1, 4] <= 0.20
+    assert ef_pair[1, 11] == 0.0  # Generic `ACTION_STATE (0x8000)` bleed blocked on ADJ-vs-lead-VERB mismatch!
+
+    # 2. Symmetric cross-beat `self_pair` (`sp=9 <-> sp=9`) vs non-self-pair sentence-final cliché (`識是非`)
+    u_sp = {
+        "norm_text": "何人左手作右字",
+        "length": 7,
+        "coarse_upos": [6, 0, 0, 0, 2, 0, 0],
+        "sem_masks": [0, 256, 4096, 256, 32768, 4096, 512],
+        "rhythm_id": 8,
+        "self_pair_mask": 9,
+    }
+    d_sp_good = {
+        "norm_text": "無騎北將服南官",
+        "length": 7,
+        "coarse_upos": [2, 0, 0, 0, 2, 0, 0],
+        "sem_masks": [0, 272, 4096, 768, 32768, 4096, 768],
+        "rhythm_id": 8,
+        "self_pair_mask": 9,
+    }
+    d_cliche_bad = {
+        "norm_text": "繫肘方書識是非",
+        "length": 7,
+        "coarse_upos": [2, 0, 0, 0, 2, 0, 0],
+        "sem_masks": [32832, 256, 4100, 576, 49152, 32768, 33280],
+        "rhythm_id": 8,
+        "self_pair_mask": 0,
+    }
+    ef_sp = build_explicit_features_batch([u_sp, u_sp], [d_sp_good, d_cliche_bad], ccpoem_cos=[0.35, 0.35])
+    assert ef_sp[0, :7].mean() > ef_sp[1, :7].mean()
+    assert ef_sp[1, 12] == 0.0 and ef_sp[1, 13] == 0.0
+
+    # 3. Production fine-tuned `reranker_int8.onnx` behavioral checks across all 4 adversarial families
+    prod_onnx = MODELS_DIR / "reranker_int8.onnx"
+    if not prod_onnx.is_file():
+        return
+
+    from cento.profile.profiler import LineProfiler
+
+    profiler = LineProfiler()
+    reranker = OnnxReranker(prod_onnx)
+
+    def _pair_utility(u_txt: str, d_txt: str) -> tuple[float, dict[str, float]]:
+        pu = profiler.profile_line(u_txt)
+        pd = profiler.profile_line(d_txt)
+        sc = reranker.score_couplet(pu, pd, ccpoem_cos=0.35)
+        return 0.55 * sc["s_syn"] + 0.45 * sc["s_sem"], sc
+
+    # (a) 2-2-3 attributive nominal > 2-2-1-2 lead verb
+    u_shaolin, _ = _pair_utility("使君家世舊湖海", "禪老家風古少林")
+    u_kunluqi, _ = _pair_utility("使君家世舊湖海", "白首儒生困路岐")
+    assert u_shaolin > u_kunluqi
+
+    # (b) True symmetric self-pair > sentence-final `是非` cliché
+    u_beijiang, _ = _pair_utility("何人左手作右字", "無騎北將服南官")
+    u_qianxian, _ = _pair_utility("何人左手作右字", "不見前賢畏後生")
+    u_shifei, _ = _pair_utility("何人左手作右字", "繫肘方書識是非")
+    assert u_beijiang > u_shifei
+    assert u_qianxian > u_shifei
+
+    # (c) & (d) Lianmian + fauna > `ADV+VERB` + astronomy (`行看勁氣噓長虹`) & single-char homophone (`已凝重露資清氣`)
+    u_duhe, _ = _pair_utility("愁聞獨鶴悲寒角", "邂逅孤豚笑肥牛")
+    u_changhong, _ = _pair_utility("行看勁氣噓長虹", "邂逅孤豚笑肥牛")
+    u_zhonglu, _ = _pair_utility("已凝重露資清氣", "邂逅孤豚笑肥牛")
+    assert u_duhe > u_changhong
+    assert u_duhe > u_zhonglu
+
+    # Rescued adaptive-recall couplets receive strong parallel confidence
+    u_jianqian, _ = _pair_utility("砌下落梅如雪亂", "檻前輕浪帶鷗來")
+    u_bocao, _ = _pair_utility("撥草瞻風尋劍客", "尋章摘句老鵰蟲")
+    assert u_jianqian >= 0.80
+    assert u_bocao >= 0.72
